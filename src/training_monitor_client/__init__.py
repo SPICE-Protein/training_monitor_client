@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+"""Python client for the SPICE training monitor.
+
+    import training_monitor_client as tm
+
+    run = tm.init(project="posttrain", run="1hyq", config={"lr": 3e-4})
+    for episode in range(40):
+        run.log(step=episode, loss=..., q_mean=...)
+    run.finish()
+
+Credentials come from `SPICE_MONITOR_URL` and `SPICE_MONITOR_TOKEN` when the
+arguments are omitted, and `SPICE_PROJECT` / `SPICE_RUN` name the run, so a
+training script can stay free of secrets. Points are spooled to a local file
+and posted from a background thread; see `settings` for the modes.
+"""
+from __future__ import annotations
+
+from .aio import AsyncRun
+from .framework import hf_callback, keras_callback, lightning_logger
+from .run import Run
+from .settings import (ConfigError, MODES, Settings, DEFAULT_SERVER,
+                       resolve)
+
+__version__ = "0.1.0"
+
+__all__ = ["init", "init_async", "Run", "AsyncRun", "Settings", "ConfigError",
+           "resolve", "MODES", "DEFAULT_SERVER", "lightning_logger",
+           "hf_callback", "keras_callback", "__version__"]
+
+
+def init(server: str | None = None, token: str | None = None,
+         project: str | None = None, run: str | None = None,
+         name: str | None = None, config: dict | None = None,
+         tags: list[str] | None = None, mode: str | None = None,
+         **kwargs) -> Run:
+    """Start (or resume) a run and return the sync handle.
+
+    Any argument left out is read from the environment. `mode="offline"`
+    keeps spooling without posting; `mode="disabled"` makes every call a
+    no-op, which is what a CI job or a benchmark host wants.
+    """
+    settings = resolve(server=server, token=token, project=project, run=run,
+                       name=name, config=config, tags=tags, mode=mode,
+                       **kwargs)
+    return Run(settings)
+
+
+async def init_async(server: str | None = None, token: str | None = None,
+                     project: str | None = None, run: str | None = None,
+                     name: str | None = None, config: dict | None = None,
+                     tags: list[str] | None = None, mode: str | None = None,
+                     **kwargs) -> AsyncRun:
+    """The same as `init`, for a training loop that already awaits."""
+    settings = resolve(server=server, token=token, project=project, run=run,
+                       name=name, config=config, tags=tags, mode=mode,
+                       **kwargs)
+    return await AsyncRun.create(settings)
