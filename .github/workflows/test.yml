@@ -19,6 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # This repository uses SHA-256 objects; the runner's git init defaults to SHA-1.
+      - name: Default git to SHA-256 repositories
+        run: git config --global init.defaultObjectFormat sha256
+
       - uses: actions/checkout@v4
 
       - uses: astral-sh/setup-uv@v6
