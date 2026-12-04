@@ -50,9 +50,17 @@ class Writer:
             return
 
         def loop() -> None:
+            # The transport never raises on network errors, but a bug in the
+            # payload builder must not kill the only thread that uploads.
             while not self._stop.wait(self.flush_seconds):
+                try:
+                    self.flush()
+                except Exception:  # noqa: BLE001 - the next tick retries
+                    pass
+            try:
                 self.flush()
-            self.flush()
+            except Exception:  # noqa: BLE001 - the spool keeps the points
+                pass
 
         self._thread = threading.Thread(target=loop, daemon=True,
                                         name=f"spice-monitor-{self.run}")

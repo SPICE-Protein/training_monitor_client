@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import time
 from dataclasses import dataclass, field
@@ -20,8 +21,9 @@ from dataclasses import dataclass, field
 import httpx
 
 from . import wire
+from .version import __version__
 
-USER_AGENT = "training-monitor-client/0.1.0"
+USER_AGENT = f"training-monitor-client/{__version__}"
 
 
 @dataclass
@@ -90,6 +92,35 @@ class SyncTransport:
         return self._send("POST", path, content=data, params=params,
                           headers={"Content-Type": content_type})
 
+    def post_file(self, path: str, file_path: str, content_type: str,
+                  params: dict | None = None) -> Reply:
+        """Upload a file without reading it into memory.
+
+        The file is reopened for every attempt: a consumed file object
+        cannot be sent twice, and the body is the one thing here that can
+        be arbitrarily large. Content-Length is set from the size so the
+        server can refuse an oversized upload before reading it.
+        """
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            return Reply()
+        reply = Reply()
+        headers = {"Content-Type": content_type,
+                   "Content-Length": str(size)}
+        for attempt in range(self.retries + 1):
+            try:
+                with open(file_path, "rb") as handle:
+                    reply = self._once("POST", path, handle, params, headers)
+            except OSError:
+                return Reply()
+            if not Backoff.again(wire.classify(reply.status), attempt,
+                                 self.retries):
+                return reply
+            time.sleep(self.backoff.delay(attempt,
+                                          wire.retry_after(reply.headers)))
+        return reply
+
     def get_json(self, path: str, params: dict | None = None) -> Reply:
         return self._send("GET", path, params=params)
 
@@ -147,6 +178,34 @@ class AsyncTransport:
                          params: dict | None = None) -> Reply:
         return await self._send("POST", path, content=data, params=params,
                                 headers={"Content-Type": content_type})
+
+    async def post_file(self, path: str, file_path: str, content_type: str,
+                        params: dict | None = None) -> Reply:
+        """Upload a file without blocking the loop while it is read."""
+        try:
+            size = await asyncio.to_thread(os.path.getsize, file_path)
+        except OSError:
+            return Reply()
+
+        async def body():
+            with open(file_path, "rb") as handle:
+                while True:
+                    block = await asyncio.to_thread(handle.read, 1 << 20)
+                    if not block:
+                        break
+                    yield block
+
+        headers = {"Content-Type": content_type,
+                   "Content-Length": str(size)}
+        reply = Reply()
+        for attempt in range(self.retries + 1):
+            reply = await self._once("POST", path, body(), params, headers)
+            if not Backoff.again(wire.classify(reply.status), attempt,
+                                 self.retries):
+                return reply
+            await asyncio.sleep(
+                self.backoff.delay(attempt, wire.retry_after(reply.headers)))
+        return reply
 
     async def get_json(self, path: str, params: dict | None = None) -> Reply:
         return await self._send("GET", path, params=params)

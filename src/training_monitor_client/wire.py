@@ -9,6 +9,7 @@ socket.
 from __future__ import annotations
 
 import math
+import secrets
 import time
 
 # Statuses worth repeating. A 409 or a 422 means the body is wrong and a
@@ -31,15 +32,21 @@ def number(value):
 
 
 def points(step, values: dict, wall: float | None = None) -> list[dict]:
-    """One metric point per finite value, all at the same step."""
+    """One metric point per finite value, all at the same step.
+
+    Each point carries an id that is stable for the life of the record, so a
+    batch the writer retries after a lost response is stored once: the server
+    skips ids it already has instead of writing a second attempt at the step.
+    """
     when = time.time() if wall is None else float(wall)
+    batch = secrets.token_hex(8)
     out = []
-    for key, value in values.items():
+    for index, (key, value) in enumerate(values.items()):
         v = number(value)
         if v is None:
             continue
-        out.append({"key": str(key), "step": float(step), "value": v,
-                    "wall": when})
+        out.append({"id": f"{batch}-{index}", "key": str(key),
+                    "step": float(step), "value": v, "wall": when})
     return out
 
 
@@ -54,8 +61,20 @@ def heartbeat_body(run: str, data: dict, state: str | None = None) -> dict:
     return body
 
 
-def run_body(key: str, name: str, config: dict, state: str = "running") -> dict:
-    return {"key": key, "name": name, "config": config, "state": state}
+def run_body(key: str, name: str, config: dict | None = None,
+             state: str = "running", tags: list[str] | None = None) -> dict:
+    """The registration body; absent fields are left for the server to keep.
+
+    `config=None` and `tags=None` are omitted, not sent as empty values: a
+    client that registers a run before it knows its hyperparameters must not
+    erase what an earlier session or the harvest recorded.
+    """
+    body = {"key": key, "name": name, "state": state}
+    if config is not None:
+        body["config"] = config
+    if tags is not None:
+        body["tags"] = tags
+    return body
 
 
 def classify(status: int) -> str:

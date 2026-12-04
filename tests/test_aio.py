@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 import asyncio
+import threading
 
-from conftest import AsyncSender, make_settings
+import pytest
+
+from conftest import AsyncSender, Sender, make_settings
 from training_monitor_client.aio import AsyncRun
 from training_monitor_client.spool import Spool
 
@@ -23,10 +26,21 @@ async def test_init_registers_the_run_with_its_config(tmp_path):
     await run.finish()
 
 
-async def test_an_empty_config_does_not_rewrite_the_run_row(tmp_path):
+async def test_an_empty_config_registers_without_a_config_field(tmp_path):
     sender = AsyncSender()
     run = await AsyncRun.create(make_settings(tmp_path), sender=sender)
-    assert [p for p in sender.paths() if p.endswith("/runs")] == []
+    calls = [c for c in sender.calls if c[0].endswith("/runs")]
+    assert len(calls) == 1
+    assert "config" not in calls[0][1]
+    await run.finish()
+
+
+async def test_tags_are_registered_with_the_run(tmp_path):
+    sender = AsyncSender()
+    run = await AsyncRun.create(
+        make_settings(tmp_path, tags=["baseline"]), sender=sender)
+    body = [c for c in sender.calls if c[0].endswith("/runs")][0][1]
+    assert body["tags"] == ["baseline"]
     await run.finish()
 
 
@@ -92,6 +106,71 @@ async def test_finish_sends_the_state_and_closes(tmp_path):
                  if c[0].endswith("/ingest/heartbeat")]
     assert heartbeat[0][1]["state"] == "failed"
     assert sender.closed
+
+
+class _YieldingSender(AsyncSender):
+    """Yields between reading a batch and recording it, like a real socket."""
+
+    async def post_json(self, path, body):
+        await asyncio.sleep(0)
+        return Sender.post_json(self, path, body)
+
+
+async def test_two_flushes_at_once_send_every_point_once(tmp_path):
+    sender = _YieldingSender()
+    run = await AsyncRun.create(make_settings(tmp_path), sender=sender)
+    for step in range(11):
+        await run.log(step, **{f"m{index}": 0.5 for index in range(100)})
+    assert await asyncio.gather(run.sync(), run.sync()) == [True, True]
+    points = [p for c in sender.calls if c[0].endswith("/ingest/metrics")
+              for p in c[1]["points"]]
+    assert len(points) == 1100
+    assert len({(p["key"], p["step"]) for p in points}) == 1100
+    await run.finish()
+
+
+async def test_spool_writes_run_off_the_event_loop(tmp_path, monkeypatch):
+    run = await AsyncRun.create(make_settings(tmp_path), sender=AsyncSender())
+    threads = []
+    original = run.writer.spool.append
+
+    def record(points):
+        threads.append(threading.get_ident())
+        original(points)
+
+    monkeypatch.setattr(run.writer.spool, "append", record)
+    await run.log(1, loss=0.5)
+    assert threads and threads[0] != threading.get_ident()
+    await run.finish()
+
+
+async def test_finish_reports_whether_points_are_left(tmp_path):
+    sender = AsyncSender()
+    run = await AsyncRun.create(make_settings(tmp_path), sender=sender)
+    await run.log(1, loss=0.5)
+    assert run.pending == 1
+    assert await run.finish() is True
+    assert run.pending == 0
+
+
+async def test_finish_reports_a_failed_final_flush(tmp_path):
+    settings = make_settings(tmp_path)
+    run = await AsyncRun.create(
+        settings, sender=AsyncSender(fail={"ingest/metrics": 503}))
+    await run.log(1, loss=0.5)
+    assert await run.finish() is False
+    assert Spool(settings.spool_path, settings.spool_bytes).load()
+
+
+async def test_an_async_context_manager_marks_a_raise_as_failed(tmp_path):
+    sender = AsyncSender()
+    with pytest.raises(ZeroDivisionError):
+        async with await AsyncRun.create(make_settings(tmp_path),
+                                         sender=sender):
+            raise ZeroDivisionError
+    heartbeat = [c for c in sender.calls
+                 if c[0].endswith("/ingest/heartbeat")]
+    assert heartbeat[-1][1]["state"] == "failed"
 
 
 async def test_a_dataset_reads_files_off_the_loop(tmp_path):

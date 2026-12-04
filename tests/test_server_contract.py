@@ -76,7 +76,7 @@ def test_a_metric_and_a_structure_reach_the_dashboard(sdk, tmp_path):
                            client=client)
     settings = Settings(server="http://testserver", token=token, project=pid,
                         run="1hyq", name="1HYQ",
-                        config={"lr": 3e-4},
+                        config={"lr": 3e-4}, tags=["baseline"],
                         spool_dir=str(tmp_path / "spool"),
                         flush_seconds=60.0)
     pdb = tmp_path / "1hyq.pdb"
@@ -91,6 +91,7 @@ def test_a_metric_and_a_structure_reach_the_dashboard(sdk, tmp_path):
     row = _run(client, pid, "1hyq")
     assert row["state"] == "finished"
     assert row["config"]["lr"] == 3e-4
+    assert row["tags"] == ["baseline"]
     detail = client.get(f"/api/v1/runs/{row['id']}").json()
     assert {"loss", "acc"} <= set(detail["keys"])
     series = client.get(f"/api/v1/runs/{row['id']}/metrics",

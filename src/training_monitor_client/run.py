@@ -13,6 +13,7 @@ from __future__ import annotations
 import atexit
 import hashlib
 import os
+import warnings
 
 from . import wire
 from .media import mime_for
@@ -70,7 +71,8 @@ class Run:
         updated = dict(self._config) if merge else {}
         updated.update(config)
         ok = self._post(self._base + "/runs", wire.run_body(
-            self.settings.run, self.settings.display_name, updated))
+            self.settings.run, self.settings.display_name, updated,
+            tags=self.settings.tags or None))
         if ok:
             self._config = updated
         return ok
@@ -88,23 +90,38 @@ class Run:
             return False
         return self.writer.flush()
 
-    def finish(self, state: str = "finished") -> None:
+    @property
+    def pending(self) -> int:
+        """Points still waiting to be accepted by the server."""
+        return self.writer.pending if self.writer is not None else 0
+
+    def finish(self, state: str = "finished") -> bool:
         """Send what is queued, record the final state, and stop.
 
         The state goes in the heartbeat's own field, not in `data`, which is
-        what moves the run row out of `running`.
+        what moves the run row out of `running`. Returns True when no points
+        are left for a later replay; `False` means they are on the spool and
+        the next run with the same key will send them.
         """
-        if self._closed:
-            return
-        self.sync()
-        if self.transport is not None:
-            self._post(self._base + "/ingest/heartbeat",
-                       wire.heartbeat_body(self.settings.run, {}, state))
-        self._closed = True
-        if self.writer is not None:
-            self.writer.stop()
-        if self.transport is not None:
-            self.transport.close()
+        if not self._closed:
+            self.sync()
+            if self.transport is not None:
+                self._post(self._base + "/ingest/heartbeat",
+                           wire.heartbeat_body(self.settings.run, {}, state))
+            self._closed = True
+            if self.writer is not None:
+                self.writer.stop()
+            if self.transport is not None:
+                self.transport.close()
+        return self.writer is None or self.writer.pending == 0
+
+    def __enter__(self) -> "Run":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        # A training step that raised ends the run as failed, which is what
+        # the operator needs to see on the run page.
+        self.finish("failed" if exc_type else "finished")
 
     # ---------------------------------------------------------------- media
     def log_image(self, key: str, path: str, step: float = 0) -> bool:
@@ -137,11 +154,8 @@ class Run:
         if path is None:
             return self._post(self._base + "/artifacts",
                               {**query, "uri": uri})
-        data = self._read(path)
-        if data is None:
-            return False
-        reply = self.transport.post_bytes(self._base + "/artifacts/upload",
-                                          data, mime_for(path), query)
+        reply = self.transport.post_file(self._base + "/artifacts/upload",
+                                         path, mime_for(path), query)
         return reply.ok
 
     def log_dataset(self, name: str, path: str, *, note: str = "",
@@ -168,23 +182,21 @@ class Run:
 
     # -------------------------------------------------------------- private
     def _open(self) -> None:
-        # `POST /runs` replaces the config column with what it is sent, so an
-        # empty config would wipe the hyperparameters a previous session or
-        # the harvest already recorded. Without one, the first metric creates
-        # the row instead.
-        if self.transport is None or not self._config:
+        # Register the run (and its tags, if any) up front so it is visible
+        # before the first flushed batch. An empty config is omitted rather
+        # than sent as `{}`, which would erase what a previous session or the
+        # harvest recorded.
+        if self.transport is None:
             return
         self._post(self._base + "/runs", wire.run_body(
-            self.settings.run, self.settings.display_name, self._config))
+            self.settings.run, self.settings.display_name,
+            self._config or None, tags=self.settings.tags or None))
 
     def _upload(self, key: str, path: str, step: float) -> bool:
         if self.transport is None:
             return False
-        data = self._read(path)
-        if data is None:
-            return False
-        reply = self.transport.post_bytes(
-            self._base + "/ingest/media", data, mime_for(path),
+        reply = self.transport.post_file(
+            self._base + "/ingest/media", path, mime_for(path),
             {"run": self.settings.run, "key": key, "step": float(step)})
         return reply.ok
 
@@ -194,14 +206,6 @@ class Run:
     def _send_json(self, path: str, body: dict) -> dict | None:
         reply = self.transport.post_json(path, body)
         return reply.json() if reply.ok else None
-
-    @staticmethod
-    def _read(path: str) -> bytes | None:
-        try:
-            with open(path, "rb") as f:
-                return f.read()
-        except OSError:
-            return None
 
     def _at_exit(self) -> None:
         if self._closed:
@@ -230,5 +234,12 @@ def _manifest(root: str, cap: int = 50000) -> list[dict]:
             out.append({"path": relative, "sha256": digest.hexdigest(),
                         "size": size})
             if len(out) >= cap:
+                # The server refuses a larger manifest, so a version built
+                # from a capped list looks complete but is not. Say so rather
+                # than register a partial dataset silently.
+                warnings.warn(
+                    f"dataset manifest capped at {cap} files; this version "
+                    "does not cover the whole directory",
+                    RuntimeWarning, stacklevel=2)
                 return out
     return out

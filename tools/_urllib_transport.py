@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+"""The stdlib transport used by the generated single-file client.
+
+This file is not imported on its own: `tools/bundle.py` appends it to the
+package modules, where `classify`, `retry_after` and `USER_AGENT` already
+exist. It keeps the package's retry policy without adding httpx to a kernel
+that can only copy one file.
+"""
+import json
+import os
+import random
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class Reply:
+    """The outcome of one request after retries."""
+
+    __slots__ = ("status", "body", "headers")
+
+    def __init__(self, status: int = 0, body: bytes = b"", headers=None):
+        self.status = status
+        self.body = body
+        self.headers = headers or {}
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status < 300
+
+    def json(self) -> dict:
+        try:
+            return json.loads(self.body.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError):
+            return {}
+
+
+class Backoff:
+    """Exponential delays with jitter; the same policy as the package."""
+
+    def __init__(self, base: float = 0.5, cap: float = 30.0):
+        self.base = base
+        self.cap = cap
+
+    def delay(self, attempt: int, hint: float | None = None) -> float:
+        if hint is not None:
+            return hint
+        wait = min(self.cap, self.base * (2 ** attempt))
+        return wait * random.uniform(0.75, 1.25)
+
+    @staticmethod
+    def again(verdict: str, attempt: int, retries: int) -> bool:
+        return verdict == "retry" and attempt < retries
+
+
+class SyncTransport:
+    """Blocking HTTP over urllib, with the package's retry policy."""
+
+    def __init__(self, server: str, token: str, *, timeout: float = 10.0,
+                 retries: int = 4, backoff: Backoff | None = None):
+        self.server = server.rstrip("/")
+        self.timeout = timeout
+        self.retries = max(0, int(retries))
+        self.backoff = backoff or Backoff()
+        self._headers = {"Authorization": f"Bearer {token}",
+                         "User-Agent": USER_AGENT}
+
+    def post_json(self, path: str, body: dict) -> Reply:
+        return self._send("POST", path,
+                          data=json.dumps(body).encode("utf-8"),
+                          headers={"Content-Type": "application/json"})
+
+    def post_bytes(self, path: str, data: bytes, content_type: str,
+                   params: dict | None = None) -> Reply:
+        return self._send("POST", path, data=data, params=params,
+                          headers={"Content-Type": content_type})
+
+    def post_file(self, path: str, file_path: str, content_type: str,
+                  params: dict | None = None) -> Reply:
+        # http.client reads a file-like body in blocks, so a checkpoint is
+        # not copied into memory. The size is set from the file so the
+        # server can refuse an oversized upload before reading it.
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            return Reply()
+        return self._send(
+            "POST", path, opener=lambda: open(file_path, "rb"), params=params,
+            headers={"Content-Type": content_type,
+                     "Content-Length": str(size)})
+
+    def get_json(self, path: str, params: dict | None = None) -> Reply:
+        return self._send("GET", path, params=params)
+
+    def close(self) -> None:
+        pass
+
+    def _send(self, method: str, path: str, *, data: bytes | None = None,
+              opener=None, params: dict | None = None,
+              headers: dict | None = None) -> Reply:
+        url = self.server + path
+        if params:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        merged = {**self._headers, **(headers or {})}
+        reply = Reply()
+        for attempt in range(self.retries + 1):
+            handle = None
+            try:
+                payload = data
+                if opener is not None:
+                    handle = opener()
+                    payload = handle
+                request = urllib.request.Request(url, data=payload,
+                                                 headers=merged, method=method)
+                with urllib.request.urlopen(request,
+                                            timeout=self.timeout) as response:
+                    reply = Reply(
+                        response.status, response.read(),
+                        {key.lower(): value
+                         for key, value in response.headers.items()})
+            except urllib.error.HTTPError as exc:
+                # urllib raises on 4xx/5xx; the body and headers still matter
+                # for Retry-After and the caller's error message.
+                reply = Reply(
+                    exc.code, exc.read() or b"",
+                    {key.lower(): value
+                     for key, value in (exc.headers or {}).items()})
+            except (urllib.error.URLError, OSError, ValueError):
+                reply = Reply()
+            finally:
+                if handle is not None:
+                    handle.close()
+            if not Backoff.again(classify(reply.status), attempt, self.retries):
+                return reply
+            time.sleep(self.backoff.delay(attempt,
+                                          retry_after(reply.headers)))
+        return reply

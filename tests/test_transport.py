@@ -104,6 +104,45 @@ def test_bytes_carry_their_content_type_and_query():
     assert seen[0].url.params["run"] == "1hyq"
 
 
+def test_a_file_is_streamed_with_its_size_and_type(tmp_path):
+    path = tmp_path / "1hyq.pdb"
+    path.write_bytes(b"ATOM")
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(201)
+
+    reply = _sync(handler).post_file("/media", str(path), "chemical/x-pdb",
+                                     {"run": "r"})
+    assert reply.status == 201
+    assert seen[0].content == b"ATOM"
+    assert seen[0].headers["content-length"] == "4"
+    assert seen[0].headers["content-type"] == "chemical/x-pdb"
+    assert seen[0].url.params["run"] == "r"
+
+
+def test_a_file_is_reopened_for_a_retry(tmp_path):
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"x" * 10)
+    bodies = []
+
+    def handler(request):
+        bodies.append(request.content)
+        return httpx.Response(503 if len(bodies) < 2 else 201)
+
+    reply = _sync(handler, retries=2).post_file("/a", str(path), "application/x")
+    assert reply.ok
+    assert bodies == [b"x" * 10, b"x" * 10]
+
+
+def test_a_missing_file_is_a_reply_not_an_exception(tmp_path):
+    reply = _sync(lambda request: httpx.Response(201)).post_file(
+        "/a", str(tmp_path / "missing"), "application/x")
+    assert reply.status == 0
+    assert not reply.ok
+
+
 def test_the_user_agent_names_the_installed_version():
     import training_monitor_client
 
@@ -147,6 +186,22 @@ async def test_async_retries_the_same_way():
     reply = await _async(handler).post_json("/x", {"a": 1})
     assert reply.ok
     assert len(seen) == 2
+
+
+async def test_async_streams_a_file_too(tmp_path):
+    path = tmp_path / "mesh.glb"
+    path.write_bytes(b"glTF")
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(201)
+
+    reply = await _async(handler).post_file("/media", str(path),
+                                           "model/gltf-binary")
+    assert reply.ok
+    assert seen[0].content == b"glTF"
+    assert seen[0].headers["content-length"] == "4"
 
 
 async def test_async_connection_errors_do_not_propagate():

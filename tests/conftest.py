@@ -36,6 +36,18 @@ class Sender:
                                   "params": params, "size": len(data)}, {}))
         return self._reply(path)
 
+    def post_file(self, path: str, file_path: str, content_type: str,
+                  params: dict | None = None) -> Reply:
+        try:
+            with open(file_path, "rb") as handle:
+                size = len(handle.read())
+        except OSError:
+            return Reply()
+        self.calls.append((path, {"content_type": content_type,
+                                  "params": params, "size": size,
+                                  "file": file_path}, {}))
+        return self._reply(path)
+
     def get_json(self, path: str, params: dict | None = None) -> Reply:
         self.calls.append((path, params or {}, {}))
         return self._reply(path)
@@ -54,6 +66,10 @@ class AsyncSender(Sender):
     async def post_bytes(self, path: str, data: bytes, content_type: str,
                          params: dict | None = None) -> Reply:
         return Sender.post_bytes(self, path, data, content_type, params)
+
+    async def post_file(self, path: str, file_path: str, content_type: str,
+                        params: dict | None = None) -> Reply:
+        return Sender.post_file(self, path, file_path, content_type, params)
 
     async def get_json(self, path: str, params: dict | None = None) -> Reply:
         return Sender.get_json(self, path, params)

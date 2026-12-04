@@ -18,31 +18,44 @@ from __future__ import annotations
 
 from .aio import AsyncRun
 from .framework import hf_callback, keras_callback, lightning_logger
+from .provenance import collect_provenance
 from .run import Run
 from .settings import (ConfigError, MODES, Settings, DEFAULT_SERVER,
                        resolve)
-
-__version__ = "0.1.0"
+from .version import __version__
 
 __all__ = ["init", "init_async", "Run", "AsyncRun", "Settings", "ConfigError",
            "resolve", "MODES", "DEFAULT_SERVER", "lightning_logger",
-           "hf_callback", "keras_callback", "__version__"]
+           "hf_callback", "keras_callback", "collect_provenance",
+           "__version__"]
+
+
+def _with_provenance(config: dict | None, capture: bool) -> dict:
+    values = dict(config or {})
+    if capture and "provenance" not in values:
+        try:
+            values["provenance"] = collect_provenance()
+        except Exception:  # noqa: BLE001 - never break training start-up
+            pass
+    return values
 
 
 def init(server: str | None = None, token: str | None = None,
          project: str | None = None, run: str | None = None,
          name: str | None = None, config: dict | None = None,
          tags: list[str] | None = None, mode: str | None = None,
-         **kwargs) -> Run:
+         capture_provenance: bool = True, **kwargs) -> Run:
     """Start (or resume) a run and return the sync handle.
 
     Any argument left out is read from the environment. `mode="offline"`
     keeps spooling without posting; `mode="disabled"` makes every call a
-    no-op, which is what a CI job or a benchmark host wants.
+    no-op, which is what a CI job or a benchmark host wants. Provenance is
+    captured unless `capture_provenance=False` or the config already has it.
     """
     settings = resolve(server=server, token=token, project=project, run=run,
-                       name=name, config=config, tags=tags, mode=mode,
-                       **kwargs)
+                       name=name, config=_with_provenance(config,
+                                                         capture_provenance),
+                       tags=tags, mode=mode, **kwargs)
     return Run(settings)
 
 
@@ -50,9 +63,11 @@ async def init_async(server: str | None = None, token: str | None = None,
                      project: str | None = None, run: str | None = None,
                      name: str | None = None, config: dict | None = None,
                      tags: list[str] | None = None, mode: str | None = None,
+                     capture_provenance: bool = True,
                      **kwargs) -> AsyncRun:
     """The same as `init`, for a training loop that already awaits."""
     settings = resolve(server=server, token=token, project=project, run=run,
-                       name=name, config=config, tags=tags, mode=mode,
-                       **kwargs)
+                       name=name, config=_with_provenance(config,
+                                                         capture_provenance),
+                       tags=tags, mode=mode, **kwargs)
     return await AsyncRun.create(settings)

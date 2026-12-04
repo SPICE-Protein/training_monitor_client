@@ -3,8 +3,10 @@
 import math
 import os
 
+import pytest
+
 from conftest import Sender, make_settings
-from training_monitor_client.run import Run
+from training_monitor_client.run import Run, _manifest
 from training_monitor_client.spool import Spool
 
 
@@ -30,10 +32,20 @@ def test_init_registers_the_run_with_its_config(tmp_path):
     run.finish()
 
 
-def test_an_empty_config_does_not_rewrite_the_run_row(tmp_path):
+def test_an_empty_config_registers_without_a_config_field(tmp_path):
     sender = Sender()
     run = Run(make_settings(tmp_path), sender=sender)
-    assert [p for p in sender.paths() if p.endswith("/runs")] == []
+    calls = [c for c in sender.calls if c[0].endswith("/runs")]
+    assert len(calls) == 1
+    assert "config" not in calls[0][1]
+    run.finish()
+
+
+def test_tags_are_registered_with_the_run(tmp_path):
+    sender = Sender()
+    run = Run(make_settings(tmp_path, tags=["baseline"]), sender=sender)
+    body = [c for c in sender.calls if c[0].endswith("/runs")][0][1]
+    assert body["tags"] == ["baseline"]
     run.finish()
 
 
@@ -177,6 +189,43 @@ def test_a_dataset_registers_and_versions_in_two_calls(tmp_path):
     assert version["manifest"][0]["path"] == "a.txt"
     assert version["manifest"][0]["size"] == 5
     run.finish()
+
+
+def test_finish_reports_whether_points_are_left(tmp_path):
+    sender = Sender()
+    run = Run(make_settings(tmp_path), sender=sender)
+    run.log(1, loss=0.5)
+    assert run.pending == 1
+    assert run.finish() is True
+    assert run.pending == 0
+
+
+def test_finish_reports_a_failed_final_flush(tmp_path):
+    settings = make_settings(tmp_path)
+    run = Run(settings, sender=Sender(fail={"ingest/metrics": 503}))
+    run.log(1, loss=0.5)
+    assert run.finish() is False
+    assert Spool(settings.spool_path, settings.spool_bytes).load()
+
+
+def test_a_context_manager_marks_a_raise_as_failed(tmp_path):
+    sender = Sender()
+    with pytest.raises(ZeroDivisionError):
+        with Run(make_settings(tmp_path), sender=sender):
+            raise ZeroDivisionError
+    heartbeat = [c for c in sender.calls
+                 if c[0].endswith("/ingest/heartbeat")]
+    assert heartbeat[-1][1]["state"] == "failed"
+
+
+def test_a_capped_manifest_warns_that_the_version_is_partial(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (data / name).write_text(name)
+    with pytest.warns(RuntimeWarning, match="capped at 2"):
+        manifest = _manifest(str(data), cap=2)
+    assert len(manifest) == 2
 
 
 def test_an_artifact_can_be_a_pointer_without_bytes(tmp_path):

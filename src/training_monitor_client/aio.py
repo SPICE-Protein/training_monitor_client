@@ -34,37 +34,56 @@ class _AsyncWriter:
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._stopping = False
+        # `finish` flushes while the background task may be in its own flush.
+        # Without this, both read the same batch and each deletes it, so the
+        # batch after it vanishes.
+        self._flushing = asyncio.Lock()
+        # Spool reads and writes go to a worker thread; this keeps a submit
+        # from appending underneath a save that is already running.
+        self._spool_lock = asyncio.Lock()
 
-    def start(self) -> None:
-        pending = self.spool.load()
+    async def start(self) -> None:
+        pending = await asyncio.to_thread(self.spool.load)
         kept = self.spool.trim(pending)
         if len(kept) != len(pending):
-            self.spool.save(kept)
+            await asyncio.to_thread(self.spool.save, kept)
         self._pending = kept
         self._task = asyncio.create_task(self._loop(),
                                          name=f"spice-monitor-{self.run}")
 
-    def submit(self, points: list[dict]) -> None:
+    async def submit(self, points: list[dict]) -> None:
         if not points:
             return
         self._pending.extend(points)
-        self.spool.append(points)
-        if len(self._pending) > 4096:
+        overflow = len(self._pending) > 4096
+        if overflow:
             self._pending = self.spool.trim(self._pending)
-            self.spool.save(self._pending)
+        async with self._spool_lock:
+            if overflow:
+                await asyncio.to_thread(self.spool.save,
+                                        list(self._pending))
+            else:
+                await asyncio.to_thread(self.spool.append, points)
         self._wake.set()
+
+    @property
+    def pending(self) -> int:
+        return len(self._pending)
 
     async def flush(self) -> bool:
         if self.sender is None:
             return False
-        while self._pending:
-            batch = self._pending[:500]
-            reply = await self.sender.post_json(
-                self.path, wire.metrics_body(self.run, batch))
-            if not reply.ok:
-                return False
-            del self._pending[:len(batch)]
-            self.spool.save(self._pending)
+        async with self._flushing:
+            while self._pending:
+                batch = self._pending[:500]
+                reply = await self.sender.post_json(
+                    self.path, wire.metrics_body(self.run, batch))
+                if not reply.ok:
+                    return False
+                async with self._spool_lock:
+                    del self._pending[:len(batch)]
+                    snapshot = list(self._pending)
+                    await asyncio.to_thread(self.spool.save, snapshot)
         return True
 
     async def stop(self) -> None:
@@ -75,6 +94,8 @@ class _AsyncWriter:
             self._task = None
 
     async def _loop(self) -> None:
+        # A payload bug must not kill the only task that uploads; the points
+        # stay on the spool and the next tick tries again.
         while not self._stopping:
             try:
                 await asyncio.wait_for(self._wake.wait(),
@@ -82,8 +103,14 @@ class _AsyncWriter:
             except asyncio.TimeoutError:
                 pass
             self._wake.clear()
+            try:
+                await self.flush()
+            except Exception:  # noqa: BLE001 - retried on the next tick
+                pass
+        try:
             await self.flush()
-        await self.flush()
+        except Exception:  # noqa: BLE001 - the spool keeps the points
+            pass
 
 
 class AsyncRun:
@@ -110,9 +137,10 @@ class AsyncRun:
                 transport, settings.project, settings.run,
                 Spool(settings.spool_path, settings.spool_bytes),
                 settings.flush_seconds)
-            writer.start()
         run = cls(settings, transport, writer)
         await run._open()
+        if writer is not None:
+            await writer.start()
         return run
 
     # ---------------------------------------------------------------- write
@@ -122,7 +150,7 @@ class AsyncRun:
             return
         payload = dict(metrics or {})
         payload.update(values)
-        self.writer.submit(wire.points(step, payload))
+        await self.writer.submit(wire.points(step, payload))
 
     async def log_config(self, config: dict, merge: bool = True) -> bool:
         if not isinstance(config, dict) or self.transport is None:
@@ -131,7 +159,8 @@ class AsyncRun:
         updated.update(config)
         reply = await self.transport.post_json(
             self._base + "/runs",
-            wire.run_body(self.settings.run, self.settings.display_name, updated))
+            wire.run_body(self.settings.run, self.settings.display_name, updated,
+                          tags=self.settings.tags or None))
         if reply.ok:
             self._config = updated
         return reply.ok
@@ -149,20 +178,26 @@ class AsyncRun:
             return False
         return await self.writer.flush()
 
-    async def finish(self, state: str = "finished") -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self.writer is not None:
-            await self.writer.flush()
-        if self.transport is not None:
-            await self.transport.post_json(
-                self._base + "/ingest/heartbeat",
-                wire.heartbeat_body(self.settings.run, {}, state))
-        if self.writer is not None:
-            await self.writer.stop()
-        if self.transport is not None:
-            await self.transport.aclose()
+    @property
+    def pending(self) -> int:
+        """Points still waiting to be accepted by the server."""
+        return self.writer.pending if self.writer is not None else 0
+
+    async def finish(self, state: str = "finished") -> bool:
+        """Send the final state and stop. True when nothing is left to replay."""
+        if not self._closed:
+            self._closed = True
+            if self.writer is not None:
+                await self.writer.flush()
+            if self.transport is not None:
+                await self.transport.post_json(
+                    self._base + "/ingest/heartbeat",
+                    wire.heartbeat_body(self.settings.run, {}, state))
+            if self.writer is not None:
+                await self.writer.stop()
+            if self.transport is not None:
+                await self.transport.aclose()
+        return self.writer is None or self.writer.pending == 0
 
     # ---------------------------------------------------------------- media
     async def log_image(self, key: str, path: str, step: float = 0) -> bool:
@@ -187,11 +222,8 @@ class AsyncRun:
             reply = await self.transport.post_json(
                 self._base + "/artifacts", {**query, "uri": uri})
             return reply.ok
-        data = await asyncio.to_thread(_read, path)
-        if data is None:
-            return False
-        reply = await self.transport.post_bytes(
-            self._base + "/artifacts/upload", data, mime_for(path), query)
+        reply = await self.transport.post_file(
+            self._base + "/artifacts/upload", path, mime_for(path), query)
         return reply.ok
 
     async def log_dataset(self, name: str, path: str, *, note: str = "",
@@ -218,34 +250,25 @@ class AsyncRun:
     async def __aenter__(self) -> "AsyncRun":
         return self
 
-    async def __aexit__(self, *exc) -> None:
-        await self.finish()
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.finish("failed" if exc_type else "finished")
 
     # -------------------------------------------------------------- private
     async def _open(self) -> None:
-        # An empty config would replace the one the run already has; see Run.
-        if self.transport is None or not self._config:
+        # Register up front so the run and its tags exist before the first
+        # flushed batch. An empty config is omitted, not sent as `{}`; see Run.
+        if self.transport is None:
             return
         await self.transport.post_json(
             self._base + "/runs",
             wire.run_body(self.settings.run, self.settings.display_name,
-                          self._config))
+                          self._config or None,
+                          tags=self.settings.tags or None))
 
     async def _upload(self, key: str, path: str, step: float) -> bool:
         if self.transport is None:
             return False
-        data = await asyncio.to_thread(_read, path)
-        if data is None:
-            return False
-        reply = await self.transport.post_bytes(
-            self._base + "/ingest/media", data, mime_for(path),
+        reply = await self.transport.post_file(
+            self._base + "/ingest/media", path, mime_for(path),
             {"run": self.settings.run, "key": key, "step": float(step)})
         return reply.ok
-
-
-def _read(path: str) -> bytes | None:
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except OSError:
-        return None
