@@ -158,6 +158,35 @@ class Run:
                                          path, mime_for(path), query)
         return reply.ok
 
+    def upload_files(self, files: dict[str, str],
+                     overwrite: bool = True) -> bool:
+        """Copy local files into the project workspace.
+
+        Keys are destinations relative to the workspace root (for example
+        `runs/2026-01-02/events.log`), values are local paths. This is how a
+        remote trainer leaves its logdir where the project's source watcher
+        and the importers can read it.
+        """
+        if self.transport is None or not files:
+            return False
+        reply = self.transport.post_files(self._base + "/files/upload",
+                                          files, overwrite)
+        return reply.ok
+
+    def import_path(self, importer: str, path: str,
+                    run: str | None = None) -> bool:
+        """Run a workspace importer (`tensorboard`, `visualdl`, ...).
+
+        `path` is workspace-relative; `run` names the run the importer
+        creates or appends to.
+        """
+        if self.transport is None:
+            return False
+        body = {"importer": importer, "path": path}
+        if run:
+            body["run"] = run
+        return self._post(self._base + "/files/import", body)
+
     def log_dataset(self, name: str, path: str, *, note: str = "",
                     description: str = "") -> bool:
         """Register a directory as a dataset version.

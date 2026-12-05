@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from . import wire
+from .media import mime_for
 from .version import __version__
 
 USER_AGENT = f"training-monitor-client/{__version__}"
@@ -121,6 +122,43 @@ class SyncTransport:
                                           wire.retry_after(reply.headers)))
         return reply
 
+    def post_files(self, path: str, files: dict[str, str],
+                   overwrite: bool = True) -> Reply:
+        """Upload several files in one multipart request.
+
+        Keys are workspace-relative destinations, values are local paths.
+        The bodies are read up front: these are logs, not checkpoints, and a
+        bytes body is the one form every retry and test transport handles.
+        """
+        if not files:
+            return Reply()
+        payload = [("overwrite", (None, "true" if overwrite else "false"))]
+        payload += [("paths", (None, destination)) for destination in files]
+        for destination, local in files.items():
+            body = _read_bytes(local)
+            if body is None:
+                return Reply()
+            payload.append(("files", (os.path.basename(local), body,
+                                      mime_for(local))))
+        reply = Reply()
+        for attempt in range(self.retries + 1):
+            try:
+                response = self._client.post(path, files=payload,
+                                             headers=self._headers)
+            except (httpx.HTTPError, OSError, ValueError):
+                reply = Reply()
+            else:
+                reply = Reply(status=response.status_code,
+                              body=response.content,
+                              headers={key.lower(): value for key, value
+                                       in response.headers.items()})
+            if not Backoff.again(wire.classify(reply.status), attempt,
+                                 self.retries):
+                return reply
+            time.sleep(self.backoff.delay(attempt,
+                                          wire.retry_after(reply.headers)))
+        return reply
+
     def get_json(self, path: str, params: dict | None = None) -> Reply:
         return self._send("GET", path, params=params)
 
@@ -168,6 +206,42 @@ class AsyncTransport:
         self._own = client is None
         self._client = client or httpx.AsyncClient(base_url=server,
                                                    timeout=timeout)
+
+    async def post_files(self, path: str, files: dict[str, str],
+                         overwrite: bool = True) -> Reply:
+        """Upload several small files as one multipart request.
+
+        The bodies are read off the event loop; these are logs, not models,
+        so holding them in memory for the request is the simpler trade.
+        """
+        if not files:
+            return Reply()
+        payload = [("overwrite", (None, "true" if overwrite else "false"))]
+        payload += [("paths", (None, destination)) for destination in files]
+        for destination, local in files.items():
+            body = await asyncio.to_thread(_read_bytes, local)
+            if body is None:
+                return Reply()
+            payload.append(("files", (os.path.basename(local), body,
+                                      mime_for(local))))
+        reply = Reply()
+        for attempt in range(self.retries + 1):
+            try:
+                response = await self._client.post(
+                    path, files=payload, headers=self._headers)
+            except (httpx.HTTPError, OSError, ValueError):
+                reply = Reply()
+            else:
+                reply = Reply(status=response.status_code,
+                              body=response.content,
+                              headers={key.lower(): value for key, value
+                                       in response.headers.items()})
+            if not Backoff.again(wire.classify(reply.status), attempt,
+                                 self.retries):
+                return reply
+            await asyncio.sleep(
+                self.backoff.delay(attempt, wire.retry_after(reply.headers)))
+        return reply
 
     async def post_json(self, path: str, body: dict) -> Reply:
         return await self._send("POST", path,
@@ -239,3 +313,11 @@ class AsyncTransport:
     async def aclose(self) -> None:
         if self._own:
             await self._client.aclose()
+
+
+def _read_bytes(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None

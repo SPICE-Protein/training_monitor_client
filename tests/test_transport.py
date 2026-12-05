@@ -210,3 +210,38 @@ async def test_async_connection_errors_do_not_propagate():
 
     reply = await _async(handler, retries=1).post_json("/x", {})
     assert reply.status == 0
+
+
+def test_post_files_sends_multipart_with_destinations(tmp_path):
+    first = tmp_path / "a.log"; first.write_bytes(b"one")
+    second = tmp_path / "b.log"; second.write_bytes(b"two")
+
+    class Recorder(httpx.BaseTransport):
+        """MockTransport buffers the body, which cannot join a multipart
+        stream, so keep the request and read the stream ourselves."""
+
+        def __init__(self):
+            self.requests = []
+
+        def handle_request(self, request):
+            self.requests.append(request)
+            return httpx.Response(201)
+
+    recorder = Recorder()
+    client = httpx.Client(transport=recorder, base_url="https://m.example")
+    sender = SyncTransport("https://m.example", "tok", backoff=Backoff(base=0),
+                           client=client)
+    reply = sender.post_files("/files/upload", {
+        "runs/r/a.log": str(first), "runs/r/b.log": str(second)})
+    assert reply.status == 201
+    def flatten(chunk):
+        if isinstance(chunk, bytes):
+            return chunk
+        if isinstance(chunk, str):
+            return chunk.encode()
+        return b"".join(flatten(part) for part in chunk)
+
+    request = recorder.requests[0]
+    body = b"".join(flatten(chunk) for chunk in request.stream)
+    assert b"runs/r/a.log" in body and b"runs/r/b.log" in body
+    assert b'filename="a.log"' in body and b'filename="b.log"' in body

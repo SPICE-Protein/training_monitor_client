@@ -48,6 +48,15 @@ class Sender:
                                   "file": file_path}, {}))
         return self._reply(path)
 
+    def post_files(self, path: str, files: dict[str, str],
+                   overwrite: bool = True) -> Reply:
+        sizes = {}
+        for destination, local in files.items():
+            with open(local, "rb") as handle:
+                sizes[destination] = len(handle.read())
+        self.calls.append((path, {"files": sizes, "overwrite": overwrite}, {}))
+        return self._reply(path)
+
     def get_json(self, path: str, params: dict | None = None) -> Reply:
         self.calls.append((path, params or {}, {}))
         return self._reply(path)

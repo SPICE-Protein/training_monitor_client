@@ -226,6 +226,27 @@ class AsyncRun:
             self._base + "/artifacts/upload", path, mime_for(path), query)
         return reply.ok
 
+    async def upload_files(self, files: dict[str, str],
+                           overwrite: bool = True) -> bool:
+        """Copy local files into the project workspace (see Run)."""
+        if self.transport is None or not files:
+            return False
+        reply = await self.transport.post_files(
+            self._base + "/files/upload", files, overwrite)
+        return reply.ok
+
+    async def import_path(self, importer: str, path: str,
+                          run: str | None = None) -> bool:
+        """Run a workspace importer against `path` (see Run)."""
+        if self.transport is None:
+            return False
+        body = {"importer": importer, "path": path}
+        if run:
+            body["run"] = run
+        reply = await self.transport.post_json(
+            self._base + "/files/import", body)
+        return reply.ok
+
     async def log_dataset(self, name: str, path: str, *, note: str = "",
                           description: str = "") -> bool:
         if self.transport is None:

@@ -237,3 +237,27 @@ def test_an_artifact_can_be_a_pointer_without_bytes(tmp_path):
     assert body["run"] == "r"
     assert body["role"] == "output"
     run.finish()
+
+
+def test_upload_files_posts_destinations_and_sizes(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "metrics.csv").write_text("step,key,value\n")
+    sender = Sender()
+    run = Run(make_settings(tmp_path), sender=sender)
+    ok = run.upload_files({"runs/r/metrics.csv": str(run_dir / "metrics.csv")})
+    assert ok
+    path, body, _ = [c for c in sender.calls
+                     if c[0].endswith("/files/upload")][0]
+    assert path == "/api/v1/projects/p/files/upload"
+    assert body["files"] == {"runs/r/metrics.csv": 15}
+    assert body["overwrite"] is True
+
+
+def test_import_path_names_the_importer_and_run(tmp_path):
+    sender = Sender()
+    run = Run(make_settings(tmp_path), sender=sender)
+    assert run.import_path("visualdl", "runs/r", run="r")
+    path, body, _ = [c for c in sender.calls
+                     if c[0].endswith("/files/import")][0]
+    assert body == {"importer": "visualdl", "path": "runs/r", "run": "r"}
