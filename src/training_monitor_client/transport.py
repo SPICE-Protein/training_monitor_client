@@ -27,6 +27,18 @@ from .version import __version__
 USER_AGENT = f"training-monitor-client/{__version__}"
 
 
+def upload_timeout(size: int, base: float = 60.0) -> float:
+    """How long to wait for the server after announcing a body of `size`.
+
+    The server receives and hashes the whole body before answering, so a
+    checkpoint takes far longer than a JSON call. One second per MiB
+    tolerates a link running at 1 MiB/s; the floor keeps small uploads on a
+    sane budget. Without this, a large file hits the ordinary read timeout,
+    is retried, and the server receives it again.
+    """
+    return max(base, 60.0, size / (1 << 20))
+
+
 @dataclass
 class Reply:
     """The outcome of one request after retries."""
@@ -76,6 +88,7 @@ class SyncTransport:
                  retries: int = 4, backoff: Backoff | None = None,
                  client: httpx.Client | None = None):
         self.retries = max(0, int(retries))
+        self.timeout = timeout
         self.backoff = backoff or Backoff()
         self._headers = {"Authorization": f"Bearer {token}",
                          "User-Agent": USER_AGENT}
@@ -109,10 +122,12 @@ class SyncTransport:
         reply = Reply()
         headers = {"Content-Type": content_type,
                    "Content-Length": str(size)}
+        timeout = upload_timeout(size, self.timeout)
         for attempt in range(self.retries + 1):
             try:
                 with open(file_path, "rb") as handle:
-                    reply = self._once("POST", path, handle, params, headers)
+                    reply = self._once("POST", path, handle, params, headers,
+                                       timeout=timeout)
             except OSError:
                 return Reply()
             if not Backoff.again(wire.classify(reply.status), attempt,
@@ -134,17 +149,22 @@ class SyncTransport:
             return Reply()
         payload = [("overwrite", (None, "true" if overwrite else "false"))]
         payload += [("paths", (None, destination)) for destination in files]
+        total = 0
         for destination, local in files.items():
             body = _read_bytes(local)
             if body is None:
                 return Reply()
+            total += len(body)
             payload.append(("files", (os.path.basename(local), body,
                                       mime_for(local))))
+        timeout = httpx.Timeout(self.timeout,
+                                read=upload_timeout(total, self.timeout))
         reply = Reply()
         for attempt in range(self.retries + 1):
             try:
                 response = self._client.post(path, files=payload,
-                                             headers=self._headers)
+                                             headers=self._headers,
+                                             timeout=timeout)
             except (httpx.HTTPError, OSError, ValueError):
                 reply = Reply()
             else:
@@ -177,11 +197,15 @@ class SyncTransport:
         return reply
 
     def _once(self, method: str, path: str, content: bytes | None,
-              params: dict | None, headers: dict | None) -> Reply:
+              params: dict | None, headers: dict | None,
+              timeout: float | None = None) -> Reply:
+        options = ({}
+                   if timeout is None else
+                   {"timeout": httpx.Timeout(self.timeout, read=timeout)})
         try:
             resp = self._client.request(
                 method, path, content=content, params=params,
-                headers={**self._headers, **(headers or {})})
+                headers={**self._headers, **(headers or {})}, **options)
         except (httpx.HTTPError, OSError, ValueError):
             return Reply()
         return Reply(status=resp.status_code, body=resp.content,
@@ -200,6 +224,7 @@ class AsyncTransport:
                  retries: int = 4, backoff: Backoff | None = None,
                  client: httpx.AsyncClient | None = None):
         self.retries = max(0, int(retries))
+        self.timeout = timeout
         self.backoff = backoff or Backoff()
         self._headers = {"Authorization": f"Bearer {token}",
                          "User-Agent": USER_AGENT}
@@ -218,17 +243,22 @@ class AsyncTransport:
             return Reply()
         payload = [("overwrite", (None, "true" if overwrite else "false"))]
         payload += [("paths", (None, destination)) for destination in files]
+        total = 0
         for destination, local in files.items():
             body = await asyncio.to_thread(_read_bytes, local)
             if body is None:
                 return Reply()
+            total += len(body)
             payload.append(("files", (os.path.basename(local), body,
                                       mime_for(local))))
+        timeout = httpx.Timeout(self.timeout,
+                                read=upload_timeout(total, self.timeout))
         reply = Reply()
         for attempt in range(self.retries + 1):
             try:
                 response = await self._client.post(
-                    path, files=payload, headers=self._headers)
+                    path, files=payload, headers=self._headers,
+                    timeout=timeout)
             except (httpx.HTTPError, OSError, ValueError):
                 reply = Reply()
             else:
@@ -271,9 +301,11 @@ class AsyncTransport:
 
         headers = {"Content-Type": content_type,
                    "Content-Length": str(size)}
+        timeout = upload_timeout(size, self.timeout)
         reply = Reply()
         for attempt in range(self.retries + 1):
-            reply = await self._once("POST", path, body(), params, headers)
+            reply = await self._once("POST", path, body(), params, headers,
+                                     timeout=timeout)
             if not Backoff.again(wire.classify(reply.status), attempt,
                                  self.retries):
                 return reply
@@ -299,11 +331,15 @@ class AsyncTransport:
         return reply
 
     async def _once(self, method: str, path: str, content: bytes | None,
-                    params: dict | None, headers: dict | None) -> Reply:
+                    params: dict | None, headers: dict | None,
+                    timeout: float | None = None) -> Reply:
+        options = ({}
+                   if timeout is None else
+                   {"timeout": httpx.Timeout(self.timeout, read=timeout)})
         try:
             resp = await self._client.request(
                 method, path, content=content, params=params,
-                headers={**self._headers, **(headers or {})})
+                headers={**self._headers, **(headers or {})}, **options)
         except (httpx.HTTPError, OSError, ValueError):
             return Reply()
         return Reply(status=resp.status_code, body=resp.content,

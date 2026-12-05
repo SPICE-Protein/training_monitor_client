@@ -42,6 +42,16 @@ def _multipart(fields, files):
     return boundary, b"".join(parts)
 
 
+def _upload_timeout(size: int, base: float = 60.0) -> float:
+    """A read timeout that scales with the body the server must hash.
+
+    Mirrors `upload_timeout` in the package transport: one second per MiB,
+    with a floor for small files. Without it a checkpoint hits the ordinary
+    timeout and is sent again.
+    """
+    return max(base, 60.0, size / (1 << 20))
+
+
 class Reply:
     """The outcome of one request after retries."""
 
@@ -115,7 +125,8 @@ class SyncTransport:
         return self._send(
             "POST", path, opener=lambda: open(file_path, "rb"), params=params,
             headers={"Content-Type": content_type,
-                     "Content-Length": str(size)})
+                     "Content-Length": str(size)},
+            timeout=_upload_timeout(size, self.timeout))
 
     def post_files(self, path: str, files: dict[str, str],
                    overwrite: bool = True) -> Reply:
@@ -129,20 +140,22 @@ class SyncTransport:
             return Reply()
         fields = [("overwrite", "true" if overwrite else "false")]
         fields += [("paths", destination) for destination in files]
-        parts = []
+        parts, total = [], 0
         for destination, local in files.items():
             try:
                 with open(local, "rb") as handle:
                     body = handle.read()
             except OSError:
                 return Reply()
+            total += len(body)
             parts.append(("files", os.path.basename(local), body,
                           mime_for(local)))
         boundary, payload = _multipart(fields, parts)
         return self._send(
             "POST", path, data=payload,
             headers={"Content-Type":
-                     f"multipart/form-data; boundary={boundary}"})
+                     f"multipart/form-data; boundary={boundary}"},
+            timeout=_upload_timeout(total, self.timeout))
 
     def get_json(self, path: str, params: dict | None = None) -> Reply:
         return self._send("GET", path, params=params)
@@ -152,7 +165,8 @@ class SyncTransport:
 
     def _send(self, method: str, path: str, *, data: bytes | None = None,
               opener=None, params: dict | None = None,
-              headers: dict | None = None) -> Reply:
+              headers: dict | None = None,
+              timeout: float | None = None) -> Reply:
         url = self.server + path
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
@@ -167,8 +181,10 @@ class SyncTransport:
                     payload = handle
                 request = urllib.request.Request(url, data=payload,
                                                  headers=merged, method=method)
-                with urllib.request.urlopen(request,
-                                            timeout=self.timeout) as response:
+                with urllib.request.urlopen(
+                        request,
+                        timeout=self.timeout if timeout is None
+                        else timeout) as response:
                     reply = Reply(
                         response.status, response.read(),
                         {key.lower(): value

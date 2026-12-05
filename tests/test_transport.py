@@ -3,7 +3,8 @@
 import httpx
 
 from training_monitor_client.transport import (USER_AGENT, AsyncTransport,
-                                               Backoff, SyncTransport)
+                                               Backoff, SyncTransport,
+                                               upload_timeout)
 
 
 def _sync(handler, retries=3):
@@ -134,6 +135,24 @@ def test_a_file_is_reopened_for_a_retry(tmp_path):
     reply = _sync(handler, retries=2).post_file("/a", str(path), "application/x")
     assert reply.ok
     assert bodies == [b"x" * 10, b"x" * 10]
+
+
+def test_upload_timeout_grows_with_the_body():
+    assert upload_timeout(1 << 20, 10.0) == 60.0
+    assert upload_timeout(512 << 20, 10.0) == 512.0
+
+
+def test_a_file_upload_gets_a_read_timeout_for_the_hash(tmp_path):
+    path = tmp_path / "ckpt.bin"
+    path.write_bytes(b"x" * (2 << 20))
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(201)
+
+    assert _sync(handler).post_file("/a", str(path), "application/x").ok
+    assert seen[0].extensions["timeout"]["read"] == 60.0
 
 
 def test_a_missing_file_is_a_reply_not_an_exception(tmp_path):
