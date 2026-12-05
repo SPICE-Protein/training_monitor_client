@@ -2,9 +2,9 @@
 
 """Callbacks that forward a framework's own logging to a run.
 
-Each factory imports its framework inside the call, so neither Lightning,
-Transformers nor Keras becomes a dependency of this package. The callback
-only translates: metrics go through `run.log`, hyperparameters through
+Each factory imports its framework inside the call, so none of Lightning,
+Transformers, Keras or Paddle becomes a dependency. The callback only
+translates: metrics go through `run.log`, hyperparameters through
 `run.log_config`, and the end of training through `run.finish`.
 
     import training_monitor_client as tm
@@ -15,18 +15,27 @@ only translates: metrics go through `run.log`, hyperparameters through
     trainer = transformers.Trainer(..., callbacks=[tm.hf_callback(run)])
 
     model.fit(..., callbacks=[tm.keras_callback(run)])
+
+    model.fit(..., callbacks=[tm.paddle_callback(run)])
 """
 from __future__ import annotations
 
 import math
 
-__all__ = ["lightning_logger", "hf_callback", "keras_callback"]
+__all__ = ["lightning_logger", "hf_callback", "keras_callback",
+           "paddle_callback"]
 
 
-def _metrics(values) -> dict:
-    """Finite numeric floats only; framework logs carry strings and NaNs."""
+def _metrics(values, unwrap: bool = False) -> dict:
+    """Finite numeric floats only; framework logs carry strings and NaNs.
+
+    Paddle reports a metric as a one-element list at batch end, so `unwrap`
+    takes its first element the way Paddle's own VisualDL callback does.
+    """
     out = {}
     for key, value in (values or {}).items():
+        if unwrap and isinstance(value, (list, tuple)):
+            value = value[0] if value else None
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
         if math.isfinite(float(value)):
@@ -114,6 +123,43 @@ def keras_callback(run):
             values = _metrics(logs or {})
             if values:
                 run.log(step=float(epoch) + 1.0, metrics=values)
+
+        def on_train_end(self, logs=None):
+            run.finish("finished")
+
+    return SpiceCallback()
+
+
+def paddle_callback(run):
+    """A `paddle.callbacks.Callback` for `paddle.Model.fit`.
+
+    Tags carry the same `train/` and `eval/` prefixes that Paddle's own
+    VisualDL callback writes, so a dashboard built from either source reads
+    the same series. Batch steps are 1-based to match that callback.
+    """
+    from paddle import callbacks as _callbacks
+
+    class SpiceCallback(_callbacks.Callback):
+        epoch = 0
+
+        def on_epoch_begin(self, epoch=None, logs=None):
+            # `on_eval_end` has no step of its own; evaluation belongs to the
+            # epoch it closed, which is also what Paddle's VisualDL does.
+            self.epoch = int(epoch or 0)
+
+        def on_train_batch_end(self, step=None, logs=None):
+            values = _metrics(logs or {}, unwrap=True)
+            if values:
+                run.log(step=float(step or 0) + 1.0,
+                        metrics={f"train/{key}": value
+                                 for key, value in values.items()})
+
+        def on_eval_end(self, logs=None):
+            values = _metrics(logs or {}, unwrap=True)
+            if values:
+                run.log(step=float(self.epoch),
+                        metrics={f"eval/{key}": value
+                                 for key, value in values.items()})
 
         def on_train_end(self, logs=None):
             run.finish("finished")

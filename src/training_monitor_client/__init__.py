@@ -17,7 +17,8 @@ and posted from a background thread; see `settings` for the modes.
 from __future__ import annotations
 
 from .aio import AsyncRun
-from .framework import hf_callback, keras_callback, lightning_logger
+from .framework import (hf_callback, keras_callback, lightning_logger,
+                        paddle_callback)
 from .provenance import collect_provenance
 from .run import Run
 from .settings import (ConfigError, MODES, Settings, DEFAULT_SERVER,
@@ -26,7 +27,8 @@ from .version import __version__
 
 __all__ = ["init", "init_async", "Run", "AsyncRun", "Settings", "ConfigError",
            "resolve", "MODES", "DEFAULT_SERVER", "lightning_logger",
-           "hf_callback", "keras_callback", "collect_provenance",
+           "hf_callback", "keras_callback", "paddle_callback",
+           "collect_provenance",
            "__version__"]
 
 

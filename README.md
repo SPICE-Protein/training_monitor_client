@@ -113,10 +113,12 @@ directory when the cache is wiped between sessions.
 trainer = pl.Trainer(logger=tm.lightning_logger(run))
 trainer = transformers.Trainer(..., callbacks=[tm.hf_callback(run)])
 model.fit(..., callbacks=[tm.keras_callback(run)])
+model.fit(..., callbacks=[tm.paddle_callback(run)])
 ```
 
-Each callback imports its framework when called, so Lightning, Transformers
-and Keras stay optional. Hyperparameters, metrics and the end of training are
+Each callback imports its framework when called, so Lightning, Transformers,
+Keras and Paddle stay optional. The Paddle callback writes the same
+`train/<metric>` and `eval/<metric>` tags as Paddle's VisualDL callback. Hyperparameters, metrics and the end of training are
 forwarded; strings and NaNs are dropped.
 
 ## Retry and failure
