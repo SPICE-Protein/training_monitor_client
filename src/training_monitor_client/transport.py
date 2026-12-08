@@ -106,6 +106,30 @@ class SyncTransport:
         return self._send("POST", path, content=data, params=params,
                           headers={"Content-Type": content_type})
 
+    def put_bytes(self, path: str, data: bytes,
+                  params: dict | None = None) -> Reply:
+        return self._send("PUT", path, content=data, params=params,
+                          headers={"Content-Type": "application/octet-stream"})
+
+    def put_file_url(self, url: str, file_path: str, content_type: str = "",
+                     headers: dict | None = None) -> Reply:
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            return Reply()
+        merged = dict(headers or {})
+        if content_type:
+            merged.setdefault("Content-Type", content_type)
+        merged["Content-Length"] = str(size)
+        timeout = upload_timeout(size, self.timeout)
+        try:
+            with open(file_path, "rb") as handle:
+                res = httpx.put(url, content=handle, headers=merged, timeout=timeout)
+                return Reply(res.status_code, res.content,
+                             {k.lower(): v for k, v in res.headers.items()})
+        except (httpx.HTTPError, OSError):
+            return Reply()
+
     def post_file(self, path: str, file_path: str, content_type: str,
                   params: dict | None = None) -> Reply:
         """Upload a file without reading it into memory.

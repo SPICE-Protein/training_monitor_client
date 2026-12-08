@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 MODES = ("online", "offline", "disabled")
 DEFAULT_SERVER = "http://127.0.0.1:8080"
 DEFAULT_FLUSH_SECONDS = 5.0
+DEFAULT_TELEMETRY_SECONDS = 15.0
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_RETRIES = 4
 DEFAULT_SPOOL_BYTES = 100 * 1024 * 1024
@@ -52,9 +53,18 @@ class Settings:
     mode: str = "online"
     spool_dir: str = ""
     flush_seconds: float = DEFAULT_FLUSH_SECONDS
+    telemetry_interval: float = DEFAULT_TELEMETRY_SECONDS
     timeout: float = DEFAULT_TIMEOUT
     retries: int = DEFAULT_RETRIES
     spool_bytes: int = DEFAULT_SPOOL_BYTES
+    rank: int | None = None
+    world_size: int | None = None
+    group: str = ""
+    seed: int | None = None
+
+    @property
+    def is_primary_rank(self) -> bool:
+        return self.rank is None or self.rank == 0
 
     @property
     def display_name(self) -> str:
@@ -74,15 +84,29 @@ class Settings:
         return os.path.join(self.spool_dir, stem + ".jsonl")
 
 
+def _opt_int(value, env_name: str) -> int | None:
+    if value is not None:
+        return int(value)
+    raw = os.environ.get(env_name)
+    if raw is not None and raw.lstrip("-").isdigit():
+        return int(raw)
+    return None
+
+
 def resolve(*, server: str | None = None, token: str | None = None,
             project: str | None = None, run: str | None = None,
             name: str | None = None, config: dict | None = None,
             tags: list[str] | None = None, mode: str | None = None,
             spool_dir: str | None = None,
             flush_seconds: float | None = None,
+            telemetry_interval: float | None = None,
             timeout: float | None = None,
             retries: int | None = None,
-            spool_bytes: int | None = None) -> Settings:
+            spool_bytes: int | None = None,
+            rank: int | None = None,
+            world_size: int | None = None,
+            group: str | None = None,
+            seed: int | None = None) -> Settings:
     """Merge arguments, environment variables and defaults."""
     mode = (mode or os.environ.get("SPICE_MONITOR_MODE") or "online").lower()
     if mode not in MODES:
@@ -98,6 +122,22 @@ def resolve(*, server: str | None = None, token: str | None = None,
     if mode == "online" and not token:
         raise ConfigError(
             "token is required for online mode (SPICE_MONITOR_TOKEN)")
+    resolved_rank = _opt_int(rank, "RANK")
+    resolved_world = _opt_int(world_size, "WORLD_SIZE")
+    resolved_group = (group or os.environ.get("SPICE_GROUP") or "").strip()
+    if not resolved_group and resolved_world and resolved_world > 1:
+        addr = os.environ.get("MASTER_ADDR", "")
+        port = os.environ.get("MASTER_PORT", "")
+        if addr:
+            resolved_group = f"{addr}:{port}" if port else addr
+    if telemetry_interval is not None:
+        tel_sec = float(telemetry_interval)
+    else:
+        raw_tel = os.environ.get("SPICE_MONITOR_TELEMETRY_INTERVAL")
+        try:
+            tel_sec = float(raw_tel) if raw_tel is not None else DEFAULT_TELEMETRY_SECONDS
+        except ValueError:
+            tel_sec = DEFAULT_TELEMETRY_SECONDS
     return Settings(
         server=server, token=token, project=project, run=run,
         name=name or run, config=dict(config or {}),
@@ -106,7 +146,12 @@ def resolve(*, server: str | None = None, token: str | None = None,
         or _cache_root(),
         flush_seconds=float(flush_seconds if flush_seconds is not None
                             else DEFAULT_FLUSH_SECONDS),
+        telemetry_interval=tel_sec,
         timeout=float(timeout if timeout is not None else DEFAULT_TIMEOUT),
         retries=int(retries if retries is not None else DEFAULT_RETRIES),
         spool_bytes=int(spool_bytes if spool_bytes is not None
-                        else DEFAULT_SPOOL_BYTES))
+                        else DEFAULT_SPOOL_BYTES),
+        rank=resolved_rank,
+        world_size=resolved_world,
+        group=resolved_group,
+        seed=seed)

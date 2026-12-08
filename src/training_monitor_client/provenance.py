@@ -47,8 +47,8 @@ def command_line(argv: list[str] | None = None) -> str:
     return " ".join(out)[:2000]
 
 
-def _git_provenance(cwd: str) -> dict:
-    """Commit, branch and dirty flag when the current directory is a repo."""
+def _git_provenance(cwd: str, *, capture_diff: bool = True) -> dict:
+    """Commit, branch, dirty flag and optional patch when inside a repo."""
     def git(*args):
         try:
             out = subprocess.run(["git", "-C", cwd, *args], capture_output=True,
@@ -60,29 +60,94 @@ def _git_provenance(cwd: str) -> dict:
     commit = git("rev-parse", "HEAD")
     if not commit:
         return {}
-    found = {
+    found: dict = {
         "git_commit": commit,
         "git_branch": git("rev-parse", "--abbrev-ref", "HEAD") or "",
     }
     dirty = git("status", "--porcelain")
     if dirty is not None:
         found["git_dirty"] = bool(dirty)
+        if dirty and capture_diff:
+            patch = git("diff", "HEAD")
+            if patch:
+                cap = 256 * 1024
+                if len(patch) > cap:
+                    patch = patch[:cap] + "\n... [truncated]"
+                found["git_patch"] = patch
     root = git("rev-parse", "--show-toplevel")
     if root:
         found["git_root"] = root
     return found
 
 
-def collect_provenance(cwd: str | None = None) -> dict:
+_ENV_PREFIXES = ("TORCH_", "NCCL_", "CUDA_", "HF_", "SPICE_ADAPTER")
+_ENV_EXACT = {"OMP_NUM_THREADS", "MKL_NUM_THREADS", "CONTAINER_IMAGE",
+              "IMAGE_TAG", "PYTHONHASHSEED"}
+
+
+def _env_provenance() -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, val in os.environ.items():
+        if not (key in _ENV_EXACT or key.startswith(_ENV_PREFIXES)):
+            continue
+        if _SECRET_FLAG.search(key):
+            out[key] = "***"
+        else:
+            out[key] = str(val)[:512]
+    return out
+
+
+def _dist_provenance() -> dict:
+    dist: dict = {}
+    for key, env_name in (("rank", "RANK"), ("local_rank", "LOCAL_RANK"),
+                          ("world_size", "WORLD_SIZE")):
+        raw = os.environ.get(env_name)
+        if raw is not None and raw.lstrip("-").isdigit():
+            dist[key] = int(raw)
+    for key, env_name in (("master_addr", "MASTER_ADDR"),
+                          ("master_port", "MASTER_PORT")):
+        raw = os.environ.get(env_name)
+        if raw:
+            dist[key] = raw
+    if not dist:
+        return {}
+    if dist.get("world_size", 1) <= 1 and "rank" not in dist:
+        return {}
+    return dist
+
+
+def _lockfile_provenance(roots: list[str]) -> dict[str, str]:
+    import hashlib
+    for base in roots:
+        if not base:
+            continue
+        for name in ("uv.lock", "poetry.lock", "requirements.txt"):
+            path = os.path.join(base, name)
+            if os.path.isfile(path):
+                try:
+                    h = hashlib.sha256()
+                    with open(path, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(65536), b""):
+                            h.update(chunk)
+                    return {"name": name, "sha256": h.hexdigest()}
+                except OSError:
+                    continue
+    return {}
+
+
+def collect_provenance(cwd: str | None = None, *,
+                       capture_diff: bool = True,
+                       capture_env: bool = True) -> dict:
     """Every field a run card can show, with empty probes left out."""
-    found = {
+    work_dir = cwd or os.getcwd()
+    found: dict = {
         "command": command_line(),
-        "cwd": cwd or os.getcwd(),
+        "cwd": work_dir,
         "host": socket.gethostname(),
         "platform": platform.platform(),
         "python": platform.python_version(),
     }
-    found.update(_git_provenance(found["cwd"]))
+    found.update(_git_provenance(work_dir, capture_diff=capture_diff))
     torch = sys.modules.get("torch")
     if torch is None:
         try:
@@ -91,7 +156,9 @@ def collect_provenance(cwd: str | None = None) -> dict:
             torch = None
     packages = {}
     for name in ("torch", "lightning", "pytorch_lightning", "transformers",
-                 "tensorflow", "keras", "jax", "numpy"):
+                 "accelerate", "deepspeed", "vllm", "peft", "trl", "datasets",
+                 "safetensors", "timm", "onnx", "tensorflow", "keras", "jax",
+                 "numpy", "scipy", "sklearn", "optuna", "ray"):
         module = sys.modules.get(name)
         version = getattr(module, "__version__", None) if module else None
         if version:
@@ -111,5 +178,15 @@ def collect_provenance(cwd: str | None = None) -> dict:
             pass
     if packages:
         found["packages"] = packages
+    if capture_env:
+        env = _env_provenance()
+        if env:
+            found["env"] = env
+        lock = _lockfile_provenance([work_dir, found.get("git_root", "")])
+        if lock:
+            found["lockfile"] = lock
+    dist = _dist_provenance()
+    if dist:
+        found["dist"] = dist
     return {key: value for key, value in found.items()
             if value not in ("", None, [], {})}

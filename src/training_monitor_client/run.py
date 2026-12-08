@@ -19,6 +19,7 @@ from . import wire
 from .media import mime_for
 from .settings import Settings
 from .spool import Spool
+from .telemetry import TelemetrySampler
 from .transport import SyncTransport
 from .writer import Writer
 
@@ -34,15 +35,31 @@ class Run:
                           retries=settings.retries)
             if settings.online else None))
         self._config = dict(settings.config)
+        if settings.group and "group" not in self._config:
+            self._config["group"] = settings.group
+        if settings.rank is not None and "rank" not in self._config:
+            self._config["rank"] = settings.rank
+        if settings.world_size is not None and "world_size" not in self._config:
+            self._config["world_size"] = settings.world_size
+        if settings.seed is not None and "seed" not in self._config:
+            self._config["seed"] = settings.seed
+        self._last_step = 0.0
         self.writer: Writer | None = None
         if not settings.disabled:
             self.writer = Writer(
                 self.transport, settings.project, settings.run,
                 Spool(settings.spool_path, settings.spool_bytes),
                 settings.flush_seconds)
+        self._telemetry: TelemetrySampler | None = None
+        if self.writer is not None and settings.telemetry_interval > 0:
+            self._telemetry = TelemetrySampler(
+                self.writer, settings.telemetry_interval,
+                step_fn=lambda: self._last_step)
         self._open()
         if self.writer is not None:
             self.writer.start()
+        if self._telemetry is not None:
+            self._telemetry.start()
         atexit.register(self._at_exit)
 
     # ---------------------------------------------------------------- write
@@ -56,6 +73,7 @@ class Run:
         """
         if self._closed or self.writer is None:
             return
+        self._last_step = float(step)
         payload = dict(metrics or {})
         payload.update(values)
         self.writer.submit(wire.points(step, payload))
@@ -104,6 +122,8 @@ class Run:
         the next run with the same key will send them.
         """
         if not self._closed:
+            if self._telemetry is not None:
+                self._telemetry.stop()
             self.sync()
             if self.transport is not None:
                 self._post(self._base + "/ingest/heartbeat",
@@ -141,12 +161,7 @@ class Run:
     def log_artifact(self, name: str, path: str | None = None, *,
                      uri: str = "", kind: str = "file",
                      role: str = "output") -> bool:
-        """Register an input or output of this run in the project registry.
-
-        With `path` the bytes go to the server's blob store; with `uri` only
-        the pointer is recorded. An input registered before training and an
-        output after it fills in the lineage graph.
-        """
+        """Register an input or output of this run in the project registry."""
         if self.transport is None:
             return False
         query = {"name": name, "kind": kind, "run": self.settings.run,
@@ -154,9 +169,85 @@ class Run:
         if path is None:
             return self._post(self._base + "/artifacts",
                               {**query, "uri": uri})
+        info = self.transport.get_json(self._base + "/artifacts/storage")
+        direct = bool(info.json().get("direct")) if info.ok else False
+        if direct and self._upload_direct(path, query):
+            return True
+        if self._upload_chunked(path, query):
+            return True
         reply = self.transport.post_file(self._base + "/artifacts/upload",
                                          path, mime_for(path), query)
         return reply.ok
+
+    def _upload_direct(self, path: str, query: dict) -> bool:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+        mime = mime_for(path)
+        signed = self.transport.post_json(
+            self._base + "/artifacts/presign",
+            {"filename": os.path.basename(path), "mime": mime})
+        data = signed.json() if signed.ok else {}
+        upload = data.get("upload") or {}
+        if not upload.get("url"):
+            return False
+        sent = self.transport.put_file_url(
+            str(upload["url"]), path, mime, upload.get("headers") or {})
+        if not sent.ok:
+            return False
+        return self._post(self._base + "/artifacts", {
+            **query, "uri": data.get("uri", ""), "size": size,
+            "meta": {"mime": mime}})
+
+    def _upload_chunked(self, path: str, query: dict) -> bool:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+        mime = mime_for(path)
+        start = self.transport.post_json(
+            self._base + "/artifacts/uploads",
+            {"filename": os.path.basename(path), "mime": mime, "size": size})
+        data = start.json() if start.ok else {}
+        upload_id = str(data.get("id") or "")
+        if not upload_id:
+            return False
+        chunk = max(1, int(data.get("chunk_size") or (16 << 20)))
+        base = f"{self._base}/artifacts/uploads/{upload_id}"
+        offset = 0
+        rewind = 0
+        done = False
+        try:
+            with open(path, "rb") as handle:
+                while True:
+                    block = handle.read(chunk)
+                    if not block:
+                        break
+                    reply = self.transport.put_bytes(
+                        base, block, {"offset": offset})
+                    if reply.status == 409:
+                        body = reply.json()
+                        received = body.get("received")
+                        if received is None \
+                                and isinstance(body.get("detail"), dict):
+                            received = body["detail"].get("received")
+                        if isinstance(received, int) and rewind < 3 \
+                                and offset <= received <= offset + len(block):
+                            rewind += 1
+                            handle.seek(received)
+                            offset = received
+                            continue
+                    if not reply.ok:
+                        return False
+                    offset += len(block)
+            finish = self.transport.post_json(
+                base + "/finish", {**query, "meta": {"mime": mime}})
+            done = finish.ok
+            return done
+        finally:
+            if not done:
+                self.transport.delete(base)
 
     def upload_files(self, files: dict[str, str],
                      overwrite: bool = True) -> bool:
@@ -187,9 +278,10 @@ class Run:
             body["run"] = run
         return self._post(self._base + "/files/import", body)
 
-    def log_dataset(self, name: str, path: str, *, note: str = "",
-                    description: str = "") -> bool:
-        """Register a directory as a dataset version.
+    def log_dataset(self, name: str, path: str = "", *, note: str = "",
+                    description: str = "", stats: dict | None = None,
+                    external_uri: str = "") -> bool:
+        """Register a directory or external URI as a dataset version.
 
         The manifest records each file's relative path, sha256 and size.
         Registering identical contents twice returns the existing version,
@@ -197,16 +289,20 @@ class Run:
         """
         if self.transport is None:
             return False
-        manifest = _manifest(path)
-        if not manifest:
+        manifest = _manifest(path) if path else []
+        if not manifest and not external_uri:
             return False
         made = self._send_json(self._base + "/datasets",
                                {"name": name, "description": description})
         if not made or not made.get("id"):
             return False
+        body: dict = {"manifest": manifest, "note": note}
+        if stats:
+            body["stats"] = stats
+        if external_uri:
+            body["external_uri"] = external_uri
         out = self._send_json(
-            f"{self._base}/datasets/{made['id']}/versions",
-            {"manifest": manifest, "note": note})
+            f"{self._base}/datasets/{made['id']}/versions", body)
         return out is not None
 
     # -------------------------------------------------------------- private

@@ -33,6 +33,7 @@ MODULES = [
     "provenance.py",
     "_urllib_transport.py",
     "writer.py",
+    "telemetry.py",
     "run.py",
 ]
 

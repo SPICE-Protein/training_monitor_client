@@ -113,6 +113,12 @@ class SyncTransport:
         return self._send("POST", path, data=data, params=params,
                           headers={"Content-Type": content_type})
 
+    def put_bytes(self, path: str, data: bytes,
+                  params: dict | None = None) -> Reply:
+        """PUT a body with the monitor's auth headers, used by chunked upload."""
+        return self._send("PUT", path, data=data, params=params,
+                          headers={"Content-Type": "application/octet-stream"})
+
     def post_file(self, path: str, file_path: str, content_type: str,
                   params: dict | None = None) -> Reply:
         # http.client reads a file-like body in blocks, so a checkpoint is
@@ -127,6 +133,42 @@ class SyncTransport:
             headers={"Content-Type": content_type,
                      "Content-Length": str(size)},
             timeout=_upload_timeout(size, self.timeout))
+
+    def put_file_url(self, url: str, file_path: str, content_type: str = "",
+                     headers: dict | None = None) -> Reply:
+        """PUT a file to a signed URL that carries its own authorization."""
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            return Reply()
+        merged = dict(headers or {})
+        if content_type:
+            merged.setdefault("Content-Type", content_type)
+        merged["Content-Length"] = str(size)
+        reply = Reply()
+        for attempt in range(2):
+            try:
+                with open(file_path, "rb") as handle:
+                    request = urllib.request.Request(
+                        url, data=handle, headers=merged, method="PUT")
+                    with urllib.request.urlopen(
+                            request,
+                            timeout=_upload_timeout(size, self.timeout)
+                    ) as response:
+                        reply = Reply(response.status, response.read(),
+                                      {key.lower(): value for key, value
+                                       in response.headers.items()})
+            except urllib.error.HTTPError as exc:
+                reply = Reply(exc.code, exc.read(),
+                              {key.lower(): value for key, value
+                               in exc.headers.items()})
+            except (urllib.error.URLError, OSError):
+                reply = Reply()
+            if reply.ok or (attempt == 0 and reply.status not in
+                            (0, 408, 429, 500, 502, 503, 504)):
+                break
+            time.sleep(1.0)
+        return reply
 
     def post_files(self, path: str, files: dict[str, str],
                    overwrite: bool = True) -> Reply:
