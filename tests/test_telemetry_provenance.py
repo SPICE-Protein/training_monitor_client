@@ -84,3 +84,24 @@ def test_settings_resolves_distributed_and_telemetry(monkeypatch):
     assert s.group == "127.0.0.1:29501"
     assert s.is_primary_rank is False
     assert s.telemetry_interval == 0.0
+
+
+def test_provenance_prefers_loaded_jax_without_blind_torch_import(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    fake_jax = types.ModuleType("jax")
+    fake_jax.__version__ = "0.5.0"
+    fake_dev = types.SimpleNamespace(device_kind="cpu")
+    fake_jax.devices = lambda: [fake_dev]
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+    monkeypatch.setenv("JAX_PLATFORMS", "cpu")
+
+    found = provenance.collect_provenance(str(tmp_path), capture_diff=False)
+    assert "torch" not in found
+    assert found["jax"] == "0.5.0"
+    assert found["packages"]["jax"] == "0.5.0"
+    assert found["gpus"] == ["cpu"]
+    assert found["env"]["JAX_PLATFORMS"] == "cpu"

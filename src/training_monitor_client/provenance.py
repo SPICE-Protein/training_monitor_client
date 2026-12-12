@@ -80,7 +80,7 @@ def _git_provenance(cwd: str, *, capture_diff: bool = True) -> dict:
     return found
 
 
-_ENV_PREFIXES = ("TORCH_", "NCCL_", "CUDA_", "HF_", "SPICE_ADAPTER")
+_ENV_PREFIXES = ("TORCH_", "NCCL_", "CUDA_", "HF_", "JAX_", "XLA_", "TF_", "SPICE_ADAPTER")
 _ENV_EXACT = {"OMP_NUM_THREADS", "MKL_NUM_THREADS", "CONTAINER_IMAGE",
               "IMAGE_TAG", "PYTHONHASHSEED"}
 
@@ -149,22 +149,17 @@ def collect_provenance(cwd: str | None = None, *,
     }
     found.update(_git_provenance(work_dir, capture_diff=capture_diff))
     torch = sys.modules.get("torch")
-    if torch is None:
-        try:
-            import torch  # noqa: PLC0415 - optional, only for provenance
-        except Exception:  # noqa: BLE001 - torch is not a dependency
-            torch = None
+    jax = sys.modules.get("jax")
     packages = {}
     for name in ("torch", "lightning", "pytorch_lightning", "transformers",
                  "accelerate", "deepspeed", "vllm", "peft", "trl", "datasets",
                  "safetensors", "timm", "onnx", "tensorflow", "keras", "jax",
+                 "equinox", "optax", "flax",
                  "numpy", "scipy", "sklearn", "optuna", "ray"):
         module = sys.modules.get(name)
         version = getattr(module, "__version__", None) if module else None
         if version:
             packages[name] = str(version)
-        elif name == "torch" and torch is not None:
-            packages[name] = str(getattr(torch, "__version__", ""))
     if torch is not None:
         found["torch"] = str(getattr(torch, "__version__", ""))
         try:
@@ -176,6 +171,16 @@ def collect_provenance(cwd: str | None = None, *,
                 found["gpus"] = names[:8]
         except Exception:  # noqa: BLE001 - a broken CUDA install is not fatal
             pass
+    if jax is not None:
+        found["jax"] = str(getattr(jax, "__version__", ""))
+        if "gpus" not in found:
+            try:
+                devices = [getattr(dev, "device_kind", None) or str(dev)
+                           for dev in jax.devices()[:8]]
+                if devices:
+                    found["gpus"] = devices
+            except Exception:  # noqa: BLE001 - device probe must not fail init
+                pass
     if packages:
         found["packages"] = packages
     if capture_env:
