@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 
 from . import wire
+from .logs import LogBuffer, LogCapture
 from .media import mime_for
 from .run import _manifest
 from .settings import Settings
@@ -122,6 +123,12 @@ class AsyncRun:
         self.writer = writer
         self._config = dict(settings.config)
         self._closed = False
+        self._stop_requested = False
+        self._log_buffer: LogBuffer | None = None
+        self._log_capture: LogCapture | None = None
+        if not settings.disabled and settings.capture_logs:
+            self._log_buffer = LogBuffer()
+            self._log_capture = LogCapture(self._log_buffer)
 
     @classmethod
     async def create(cls, settings: Settings,
@@ -141,6 +148,8 @@ class AsyncRun:
         await run._open()
         if writer is not None:
             await writer.start()
+        if run._log_capture is not None:
+            run._log_capture.start()
         return run
 
     # ---------------------------------------------------------------- write
@@ -165,15 +174,50 @@ class AsyncRun:
             self._config = updated
         return reply.ok
 
+    async def log_line(self, msg: str, *, level: str = "INFO",
+                       stream: str = "log") -> None:
+        if self._closed or self._log_buffer is None:
+            return
+        self._log_buffer.append_line(msg, stream=stream, level=level)
+
+    async def set_phase(self, phase: str) -> bool:
+        return await self.summary(phase=str(phase))
+
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_requested
+
+    def should_stop(self) -> bool:
+        return self._stop_requested
+
     async def summary(self, **values) -> bool:
         if self.transport is None:
             return False
         reply = await self.transport.post_json(
             self._base + "/ingest/heartbeat",
             wire.heartbeat_body(self.settings.run, values))
+        if reply.ok:
+            data = reply.json()
+            if data.get("action") == "stop" or data.get("stop") is True:
+                self._stop_requested = True
         return reply.ok
 
     async def sync(self) -> bool:
+        if self._log_buffer is not None and self.transport is not None:
+            self._log_buffer.flush_partials()
+            while True:
+                batch = self._log_buffer.take(100)
+                if not batch:
+                    break
+                reply = await self.transport.post_json(
+                    self._base + "/ingest/logs",
+                    wire.logs_body(self.settings.run, batch))
+                if not reply.ok:
+                    break
+                self._log_buffer.ack(len(batch))
+                data = reply.json()
+                if data.get("action") == "stop" or data.get("stop") is True:
+                    self._stop_requested = True
         if self.writer is None:
             return False
         return await self.writer.flush()
@@ -187,12 +231,17 @@ class AsyncRun:
         """Send the final state and stop. True when nothing is left to replay."""
         if not self._closed:
             self._closed = True
-            if self.writer is not None:
-                await self.writer.flush()
+            if self._log_capture is not None:
+                self._log_capture.stop()
+            await self.sync()
             if self.transport is not None:
-                await self.transport.post_json(
+                reply = await self.transport.post_json(
                     self._base + "/ingest/heartbeat",
                     wire.heartbeat_body(self.settings.run, {}, state))
+                if reply.ok:
+                    data = reply.json()
+                    if data.get("action") == "stop" or data.get("stop") is True:
+                        self._stop_requested = True
             if self.writer is not None:
                 await self.writer.stop()
             if self.transport is not None:

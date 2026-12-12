@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 MODES = ("online", "offline", "disabled")
 DEFAULT_SERVER = "http://127.0.0.1:8080"
 DEFAULT_FLUSH_SECONDS = 5.0
+DEFAULT_LOG_FLUSH_SECONDS = 1.5
 DEFAULT_TELEMETRY_SECONDS = 15.0
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_RETRIES = 4
@@ -53,6 +54,8 @@ class Settings:
     mode: str = "online"
     spool_dir: str = ""
     flush_seconds: float = DEFAULT_FLUSH_SECONDS
+    log_flush_seconds: float = DEFAULT_LOG_FLUSH_SECONDS
+    capture_logs: bool = True
     telemetry_interval: float = DEFAULT_TELEMETRY_SECONDS
     timeout: float = DEFAULT_TIMEOUT
     retries: int = DEFAULT_RETRIES
@@ -99,6 +102,8 @@ def resolve(*, server: str | None = None, token: str | None = None,
             tags: list[str] | None = None, mode: str | None = None,
             spool_dir: str | None = None,
             flush_seconds: float | None = None,
+            log_flush_seconds: float | None = None,
+            capture_logs: bool | None = None,
             telemetry_interval: float | None = None,
             timeout: float | None = None,
             retries: int | None = None,
@@ -146,6 +151,14 @@ def resolve(*, server: str | None = None, token: str | None = None,
         or _cache_root(),
         flush_seconds=float(flush_seconds if flush_seconds is not None
                             else DEFAULT_FLUSH_SECONDS),
+        log_flush_seconds=float(
+            log_flush_seconds if log_flush_seconds is not None
+            else (os.environ.get("SPICE_MONITOR_LOG_FLUSH_SECONDS")
+                  or DEFAULT_LOG_FLUSH_SECONDS)),
+        capture_logs=(
+            bool(capture_logs) if capture_logs is not None
+            else os.environ.get("SPICE_MONITOR_CAPTURE_LOGS", "1").lower()
+            not in ("0", "false", "no")),
         telemetry_interval=tel_sec,
         timeout=float(timeout if timeout is not None else DEFAULT_TIMEOUT),
         retries=int(retries if retries is not None else DEFAULT_RETRIES),

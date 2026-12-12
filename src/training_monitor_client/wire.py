@@ -61,6 +61,10 @@ def heartbeat_body(run: str, data: dict, state: str | None = None) -> dict:
     return body
 
 
+def logs_body(run: str, lines: list[dict]) -> dict:
+    return {"run": run, "lines": lines}
+
+
 def run_body(key: str, name: str, config: dict | None = None,
              state: str = "running", tags: list[str] | None = None) -> dict:
     """The registration body; absent fields are left for the server to keep.

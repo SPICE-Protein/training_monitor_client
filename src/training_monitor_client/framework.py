@@ -21,9 +21,10 @@ translates: metrics go through `run.log`, hyperparameters through
 from __future__ import annotations
 
 import math
+import time
 
 __all__ = ["lightning_logger", "hf_callback", "keras_callback",
-           "paddle_callback"]
+           "paddle_callback", "jax_logger"]
 
 
 def _metrics(values, unwrap: bool = False) -> dict:
@@ -165,3 +166,61 @@ def paddle_callback(run):
             run.finish("finished")
 
     return SpiceCallback()
+
+
+def jax_logger(run):
+    """Lightweight logger for JAX / Equinox / Optax training loops.
+
+    Converts 0-d `jax.Array` / `numpy.ndarray` leaves to finite floats,
+    tracks first-step XLA JIT compile time, and marks the run phase as
+    `compiling` before the first step finishes.
+    """
+    import jax
+
+    class JaxLogger:
+        def __init__(self):
+            self._started_at = time.perf_counter()
+            self._last_step_at: float | None = None
+            self._compiled = False
+            try:
+                devices = [f"{d.platform}:{d.device_kind}" for d in jax.devices()]
+                run.log_config({
+                    "jax_version": getattr(jax, "__version__", ""),
+                    "jax_devices": devices,
+                })
+            except Exception:  # noqa: BLE001
+                pass
+            run.set_phase("compiling")
+
+        def log_step(self, step: float, metrics: dict | None = None,
+                     **values) -> None:
+            now = time.perf_counter()
+            merged = dict(metrics or {})
+            merged.update(values)
+            clean: dict[str, float] = {}
+            for key, val in merged.items():
+                if hasattr(val, "item"):
+                    try:
+                        val = val.item()
+                    except Exception:  # noqa: BLE001
+                        continue
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    continue
+                fval = float(val)
+                if math.isfinite(fval):
+                    clean[str(key)] = fval
+            if not self._compiled:
+                self._compiled = True
+                clean.setdefault("sys/jit_compile_s", now - self._started_at)
+                run.set_phase("training")
+            elif self._last_step_at is not None:
+                dt = max(1e-6, now - self._last_step_at)
+                clean.setdefault("sys/steps_per_sec", 1.0 / dt)
+            self._last_step_at = now
+            if clean:
+                run.log(step=float(step), metrics=clean)
+
+        def finish(self, state: str = "finished") -> bool:
+            return run.finish(state)
+
+    return JaxLogger()

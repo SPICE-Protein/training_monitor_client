@@ -16,6 +16,7 @@ import os
 import warnings
 
 from . import wire
+from .logs import LogBuffer, LogCapture, LogShipper
 from .media import mime_for
 from .settings import Settings
 from .spool import Spool
@@ -44,12 +45,24 @@ class Run:
         if settings.seed is not None and "seed" not in self._config:
             self._config["seed"] = settings.seed
         self._last_step = 0.0
+        self._stop_requested = False
         self.writer: Writer | None = None
         if not settings.disabled:
             self.writer = Writer(
                 self.transport, settings.project, settings.run,
                 Spool(settings.spool_path, settings.spool_bytes),
                 settings.flush_seconds)
+        self._log_buffer: LogBuffer | None = None
+        self._log_capture: LogCapture | None = None
+        self._log_shipper: LogShipper | None = None
+        if not settings.disabled and settings.capture_logs:
+            self._log_buffer = LogBuffer()
+            self._log_capture = LogCapture(self._log_buffer)
+            self._log_shipper = LogShipper(
+                self.transport, settings.project, settings.run,
+                self._log_buffer,
+                flush_seconds=settings.log_flush_seconds,
+                on_stop=self._mark_stop)
         self._telemetry: TelemetrySampler | None = None
         if self.writer is not None and settings.telemetry_interval > 0:
             self._telemetry = TelemetrySampler(
@@ -58,6 +71,10 @@ class Run:
         self._open()
         if self.writer is not None:
             self.writer.start()
+        if self._log_capture is not None:
+            self._log_capture.start()
+        if self._log_shipper is not None:
+            self._log_shipper.start()
         if self._telemetry is not None:
             self._telemetry.start()
         atexit.register(self._at_exit)
@@ -95,18 +112,47 @@ class Run:
             self._config = updated
         return ok
 
+    def log_line(self, msg: str, *, level: str = "INFO",
+                 stream: str = "log") -> None:
+        """Record a single structured log line for the run console."""
+        if self._closed or self._log_buffer is None:
+            return
+        self._log_buffer.append_line(msg, stream=stream, level=level)
+
+    def set_phase(self, phase: str) -> bool:
+        """Update the run's execution phase (e.g. 'compiling', 'training')."""
+        return self.summary(phase=str(phase))
+
+    @property
+    def stop_requested(self) -> bool:
+        """True once the monitor has asked this run to stop gracefully."""
+        return self._stop_requested
+
+    def should_stop(self) -> bool:
+        """Alias for `stop_requested`."""
+        return self._stop_requested
+
     def summary(self, **values) -> bool:
         """Merge fields into the run summary the dashboard shows."""
         if self.transport is None:
             return False
-        return self._post(self._base + "/ingest/heartbeat",
-                          wire.heartbeat_body(self.settings.run, values))
+        reply = self.transport.post_json(
+            self._base + "/ingest/heartbeat",
+            wire.heartbeat_body(self.settings.run, values))
+        if reply.ok:
+            self._check_stop(reply)
+        return reply.ok
 
     def sync(self) -> bool:
-        """Flush queued metrics now. True if the queue emptied."""
+        """Flush queued metrics and logs now. True if the queue emptied."""
+        ok = True
+        if self._log_buffer is not None:
+            self._log_buffer.flush_partials()
+        if self._log_shipper is not None:
+            ok = self._log_shipper.flush() and ok
         if self.writer is None:
-            return False
-        return self.writer.flush()
+            return False if self._log_shipper is None else ok
+        return self.writer.flush() and ok
 
     @property
     def pending(self) -> int:
@@ -124,11 +170,18 @@ class Run:
         if not self._closed:
             if self._telemetry is not None:
                 self._telemetry.stop()
+            if self._log_capture is not None:
+                self._log_capture.stop()
             self.sync()
             if self.transport is not None:
-                self._post(self._base + "/ingest/heartbeat",
-                           wire.heartbeat_body(self.settings.run, {}, state))
+                reply = self.transport.post_json(
+                    self._base + "/ingest/heartbeat",
+                    wire.heartbeat_body(self.settings.run, {}, state))
+                if reply.ok:
+                    self._check_stop(reply)
             self._closed = True
+            if self._log_shipper is not None:
+                self._log_shipper.stop()
             if self.writer is not None:
                 self.writer.stop()
             if self.transport is not None:
@@ -332,10 +385,20 @@ class Run:
         reply = self.transport.post_json(path, body)
         return reply.json() if reply.ok else None
 
+    def _mark_stop(self) -> None:
+        self._stop_requested = True
+
+    def _check_stop(self, reply) -> None:
+        data = reply.json()
+        if data.get("action") == "stop" or data.get("stop") is True:
+            self._stop_requested = True
+
     def _at_exit(self) -> None:
         if self._closed:
             return
         try:
+            if self._log_capture is not None:
+                self._log_capture.stop()
             self.sync()
         except Exception:  # noqa: BLE001 - an exit hook must not raise
             pass
