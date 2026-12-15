@@ -12,11 +12,15 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import logging
 import os
 import warnings
 
 from . import wire
-from .logs import LogBuffer, LogCapture, LogShipper
+from .logs import (
+    LogBuffer, LogCapture, LogShipper, RunLogHandler, RunLogger,
+    make_loguru_sink, make_structlog_processor,
+)
 from .media import mime_for
 from .settings import Settings
 from .spool import Spool
@@ -55,6 +59,8 @@ class Run:
         self._log_buffer: LogBuffer | None = None
         self._log_capture: LogCapture | None = None
         self._log_shipper: LogShipper | None = None
+        self._logger: RunLogger | None = None
+        self._attached_handlers: list[tuple[logging.Logger, logging.Handler]] = []
         if not settings.disabled and settings.capture_logs:
             self._log_buffer = LogBuffer()
             self._log_capture = LogCapture(self._log_buffer)
@@ -119,6 +125,45 @@ class Run:
             return
         self._log_buffer.append_line(msg, stream=stream, level=level)
 
+    @property
+    def logger(self) -> RunLogger:
+        """Structured bound logger (Structlog-style) backed by this run."""
+        if self._logger is None:
+            self._logger = RunLogger(self._log_buffer, local_echo=True)
+        return self._logger
+
+    def attach_logging(self, logger_name: str = "",
+                       level: int | str = "INFO") -> bool:
+        """Bridge a stdlib `logging.Logger` into STM with exact levels & dedup."""
+        if self._closed or self._log_buffer is None:
+            return False
+        target = logging.getLogger(logger_name)
+        for existing_logger, _h in self._attached_handlers:
+            if existing_logger is target:
+                return True
+        handler = RunLogHandler(self._log_buffer)
+        lvl = getattr(logging, str(level).upper(), logging.INFO) if isinstance(level, str) else int(level)
+        handler.setLevel(lvl)
+        for h in target.handlers:
+            if isinstance(h, logging.StreamHandler) and h.formatter is not None:
+                handler.setFormatter(h.formatter)
+                break
+        target.addHandler(handler)
+        self._attached_handlers.append((target, handler))
+        return True
+
+    def loguru_sink(self, level: str = "INFO"):
+        """Return a sink callable for `loguru.logger.add(run.loguru_sink())`."""
+        if self._log_buffer is None:
+            return lambda _msg: None
+        return make_loguru_sink(self._log_buffer, level=level)
+
+    def structlog_processor(self, stream: str = "structlog"):
+        """Return a processor for `structlog.configure(processors=[..., run.structlog_processor()])`."""
+        if self._log_buffer is None:
+            return lambda _l, _m, event_dict: event_dict
+        return make_structlog_processor(self._log_buffer, stream=stream)
+
     def set_phase(self, phase: str) -> bool:
         """Update the run's execution phase (e.g. 'compiling', 'training')."""
         return self.summary(phase=str(phase))
@@ -142,6 +187,64 @@ class Run:
         if reply.ok:
             self._check_stop(reply)
         return reply.ok
+
+    def progress(self, name: str, current: float,
+                 total: float | None = None, *, label: str = "",
+                 unit: str = "", status: str = "running",
+                 detail: str = "") -> bool:
+        """Update a named custom progress bar for this run."""
+        if self.transport is None:
+            return False
+        import time as _time
+        payload = {
+            "run": self.settings.run,
+            "name": str(name),
+            "current": float(current),
+            "total": float(total) if total is not None else None,
+            "label": str(label or name),
+            "unit": str(unit),
+            "status": str(status or "running"),
+            "detail": str(detail),
+            "ts": _time.time(),
+        }
+        reply = self.transport.post_json(
+            self._base + "/ingest/progress", payload)
+        if reply.status == 404:
+            item = dict(payload)
+            item.pop("run", None)
+            item["updated_at"] = item.pop("ts")
+            return self.summary(progress={payload["name"]: item})
+        if reply.ok:
+            self._check_stop(reply)
+        return reply.ok
+
+    def get_progress(self) -> dict:
+        """Fetch the run's current progress bars from the server."""
+        if self.transport is None:
+            return {}
+        reply = self.transport.get_json(
+            f"{self._base}/runs/{self.settings.run}/progress")
+        return reply.json() if reply.ok else {}
+
+    def tqdm(self, iterable=None, *, name: str | None = None,
+             desc: str = "", total: float | None = None,
+             unit: str = "it", initial: float = 0,
+             mininterval: float = 1.0, local_tqdm: bool = True,
+             **tqdm_kwargs):
+        """Return a `tqdm`-compatible progress bar mirrored to STM."""
+        from .progress import ProgressBar
+        return ProgressBar(
+            iterable,
+            run=self,
+            name=name,
+            desc=desc,
+            total=total,
+            unit=unit,
+            initial=initial,
+            mininterval=mininterval,
+            local_tqdm=local_tqdm,
+            **tqdm_kwargs,
+        )
 
     def sync(self) -> bool:
         """Flush queued metrics and logs now. True if the queue emptied."""
@@ -168,6 +271,12 @@ class Run:
         the next run with the same key will send them.
         """
         if not self._closed:
+            for target, handler in self._attached_handlers:
+                try:
+                    target.removeHandler(handler)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._attached_handlers.clear()
             if self._telemetry is not None:
                 self._telemetry.stop()
             if self._log_capture is not None:

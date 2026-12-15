@@ -19,13 +19,20 @@ from __future__ import annotations
 from .aio import AsyncRun
 from .framework import (hf_callback, jax_logger, keras_callback,
                         lightning_logger, paddle_callback)
+from .logs import (RunLogHandler, RunLogger, bind_context, clear_context,
+                   log_context)
+from .progress import ProgressBar, tqdm
 from .provenance import collect_provenance
 from .run import Run
 from .settings import (ConfigError, MODES, Settings, DEFAULT_SERVER,
                        resolve)
+from .transport import SyncTransport
 from .version import __version__
 
-__all__ = ["init", "init_async", "Run", "AsyncRun", "Settings", "ConfigError",
+__all__ = ["init", "init_async", "fetch_progress", "tqdm", "ProgressBar",
+           "RunLogger", "RunLogHandler", "bind_context", "clear_context",
+           "log_context",
+           "Run", "AsyncRun", "Settings", "ConfigError",
            "resolve", "MODES", "DEFAULT_SERVER", "lightning_logger",
            "hf_callback", "jax_logger", "keras_callback", "paddle_callback",
            "collect_provenance",
@@ -73,3 +80,20 @@ async def init_async(server: str | None = None, token: str | None = None,
                                                          capture_provenance),
                        tags=tags, mode=mode, **kwargs)
     return await AsyncRun.create(settings)
+
+
+def fetch_progress(project: str, run: str, *, server: str | None = None,
+                   token: str | None = None, timeout: float = 10.0) -> dict:
+    """Fetch a run's custom progress bars without opening a Run session."""
+    settings = resolve(server=server, token=token, project=project, run=run,
+                       timeout=timeout)
+    if not settings.online:
+        return {}
+    transport = SyncTransport(settings.server, settings.token,
+                              timeout=settings.timeout, retries=0)
+    try:
+        reply = transport.get_json(
+            f"/api/v1/projects/{settings.project}/runs/{settings.run}/progress")
+        return reply.json() if reply.ok else {}
+    finally:
+        transport.close()
